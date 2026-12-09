@@ -52,7 +52,10 @@ fn main() {
                 }),
             );
 
-            Ok(dioxus_router.merge(api_router))
+            Ok(dioxus_router
+                .merge(api_router)
+                .merge(server::rest_api::build_rest_router())
+                .merge(server::mcp::build_mcp_router()))
         });
     }
 

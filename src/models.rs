@@ -284,6 +284,25 @@ pub struct SyncReportDto {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiTokenDto {
+    pub id: i64,
+    pub name: String,
+    pub scopes: String,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreatedApiTokenDto {
+    pub id: i64,
+    pub name: String,
+    pub scopes: String,
+    pub raw_token: String,
+}
+
 /// Format integer cents as display string, e.g. 12345 -> "123.45", -50 -> "-0.50".
 pub fn format_cents(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };

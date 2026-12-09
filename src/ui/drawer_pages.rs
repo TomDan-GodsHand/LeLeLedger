@@ -1,7 +1,10 @@
 use dioxus::prelude::*;
 
 use crate::api;
-use crate::models::{CategoryDto, CreateCategoryInput, TagDto, UserInfo, APP_VERSION};
+use crate::models::{
+    ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto, TagDto, UserInfo,
+    APP_VERSION,
+};
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 use crate::ui::ThemeMode;
 
@@ -172,6 +175,41 @@ pub fn SettingsPageView(
     on_toggle_theme: EventHandler<()>,
     on_logout: EventHandler<()>,
 ) -> Element {
+    let mut tokens = use_signal(Vec::<ApiTokenDto>::new);
+    let mut token_name = use_signal(String::new);
+    let mut token_scopes = use_signal(|| "read,write".to_string());
+    let mut expires_days = use_signal(|| "90".to_string());
+    let mut newly_created = use_signal(|| Option::<CreatedApiTokenDto>::None);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut nonce = use_signal(|| 0u64);
+
+    use_effect(move || {
+        let _n = nonce();
+        spawn(async move {
+            if let Ok(list) = api::list_api_tokens().await {
+                tokens.set(list);
+            }
+        });
+    });
+
+    let on_create_token = move |ev: FormEvent| {
+        ev.prevent_default();
+        err_msg.set(None);
+        let name = token_name();
+        let scopes = token_scopes();
+        let days = expires_days().trim().parse::<i64>().ok().filter(|d| *d > 0);
+        spawn(async move {
+            match api::create_api_token(name, scopes, days).await {
+                Ok(created) => {
+                    token_name.set(String::new());
+                    newly_created.set(Some(created));
+                    nonce.set(nonce() + 1);
+                }
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+        });
+    };
+
     rsx! {
         div { class: "card",
             h3 { style: "margin:0 0 8px;font-size:16px;", "账号信息" }
@@ -193,6 +231,105 @@ pub fn SettingsPageView(
                     onclick: move |_| on_logout.call(()),
                     Icon { name: "log-out", size: 16 }
                     "退出登录"
+                }
+            }
+        }
+
+        // External API & MCP Tokens Panel
+        div { class: "card",
+            h3 { style: "margin:0 0 6px;font-size:16px;", "Web API & MCP 外部接入令牌" }
+            div { style: "font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:12px;",
+                "REST API：/api/v1 · MCP 端点：/mcp · OpenAPI：/openapi/v1.json（请求头携带 Authorization: Bearer <token>）"
+            }
+
+            if let Some(err) = err_msg() {
+                div { class: "alert-error", "{err}" }
+            }
+
+            if let Some(created) = newly_created() {
+                div { style: "padding:12px;border-radius:12px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);margin-bottom:12px;",
+                    div { style: "font-size:13px;font-weight:700;color:var(--income);margin-bottom:6px;",
+                        "令牌「{created.name}」已创建（明文仅展示一次，请立即保存）："
+                    }
+                    code { style: "display:block;word-break:break-all;font-size:12px;background:var(--surface);padding:8px;border-radius:8px;user-select:all;",
+                        "{created.raw_token}"
+                    }
+                }
+            }
+
+            form { onsubmit: on_create_token, style: "margin-bottom:14px;",
+                div { style: "display:grid;grid-template-columns:1fr 110px 86px;gap:8px;margin-bottom:10px;",
+                    input {
+                        class: "input",
+                        placeholder: "令牌名称（如：AI MCP / 手机转发）",
+                        value: "{token_name}",
+                        oninput: move |e| token_name.set(e.value()),
+                        required: true,
+                    }
+                    select {
+                        class: "select",
+                        value: "{token_scopes}",
+                        onchange: move |e| token_scopes.set(e.value()),
+                        option { value: "read,write", "读写" }
+                        option { value: "read", "仅只读" }
+                    }
+                    input {
+                        class: "input",
+                        placeholder: "天数",
+                        title: "有效期天数（留空永久）",
+                        value: "{expires_days}",
+                        oninput: move |e| expires_days.set(e.value()),
+                    }
+                }
+                button { class: "btn btn-primary btn-block", r#type: "submit", "生成 API / MCP 令牌" }
+            }
+
+            if tokens().is_empty() {
+                div { style: "font-size:13px;color:var(--text-muted);", "暂无外部接入令牌。" }
+            } else {
+                div { class: "tx-list",
+                    for tk in tokens() {
+                        {
+                            let tid = tk.id;
+                            let is_revoked = tk.revoked_at.is_some();
+                            rsx! {
+                                div { class: "tx-item", key: "{tid}", style: "cursor:default;",
+                                    div { class: "tx-body",
+                                        div { class: "tx-title",
+                                            "{tk.name}"
+                                            span { class: "badge", style: "background:var(--primary-soft);color:var(--primary);", "{tk.scopes}" }
+                                            if is_revoked {
+                                                span { class: "badge", style: "background:rgba(225,29,72,0.12);color:var(--expense);", "已吊销" }
+                                            }
+                                        }
+                                        div { class: "tx-sub",
+                                            "创建：{tk.created_at}"
+                                            if let Some(ref lu) = tk.last_used_at {
+                                                " · 最近使用：{lu}"
+                                            }
+                                            if let Some(ref exp) = tk.expires_at {
+                                                " · 过期：{exp}"
+                                            }
+                                        }
+                                    }
+                                    if !is_revoked {
+                                        button {
+                                            class: "icon-btn",
+                                            style: "font-size:12px;color:var(--expense);",
+                                            onclick: move |_| {
+                                                spawn(async move {
+                                                    if api::revoke_api_token(tid).await.is_ok() {
+                                                        nonce.set(nonce() + 1);
+                                                    }
+                                                });
+                                            },
+                                            "吊销"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

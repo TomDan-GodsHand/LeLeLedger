@@ -1,10 +1,10 @@
 use dioxus::prelude::*;
 
 use crate::models::{
-    AccountDetailDto, AccountDto, CategoryDto, CreateAccountInput, CreateCategoryInput,
-    CreateImapSourceInput, CreateParseRuleInput, InboundSourceDto, MonthlySummaryDto, ParseRuleDto,
-    ParsedPreviewDto, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
-    TransactionDto, UpdateAccountInput, UserInfo,
+    AccountDetailDto, AccountDto, ApiTokenDto, CategoryDto, CreateAccountInput,
+    CreateCategoryInput, CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto,
+    InboundSourceDto, MonthlySummaryDto, ParseRuleDto, ParsedPreviewDto, SaveTransactionInput,
+    StatsOverviewDto, SyncReportDto, TagDto, TransactionDto, UpdateAccountInput, UserInfo,
 };
 
 #[server]
@@ -530,4 +530,41 @@ pub async fn ingest_test_message(
             Err(ServerFnError::new("未识别到有效账单金额，已忽略"))
         }
     }
+}
+
+#[server]
+pub async fn list_api_tokens() -> Result<Vec<ApiTokenDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::external_auth::list_api_tokens(pool, &user)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_api_token(
+    name: String,
+    scopes: String,
+    expires_days: Option<i64>,
+) -> Result<CreatedApiTokenDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::external_auth::create_api_token(pool, &user, name, scopes, expires_days)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn revoke_api_token(token_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::external_auth::revoke_api_token(pool, &user, token_id)
+        .await
+        .map_err(ServerFnError::new)
 }
