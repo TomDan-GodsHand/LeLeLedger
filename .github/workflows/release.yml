@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Dioxus CLI (dx)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: dioxus-cli
+
+      - name: Build release bundle
+        env:
+          LELELEDGER_VERSION: ${{ env.VERSION }}
+        run: |
+          dx build --release --platform web
+
+      - name: Prepare release archive
+        run: |
+          mkdir -p dist/release
+          BUNDLE_DIR="target/dx/leleledger/release/web"
+          cp "$BUNDLE_DIR/leleledger" dist/release/
+          cp -r "$BUNDLE_DIR/public" dist/release/
+          cp deploy/leleledger.service dist/release/
+          cp .env.example dist/release/
+          cd dist/release
+          tar czf ../../leleledger-${{ env.VERSION }}-linux-x64.tar.gz .
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          name: v${{ env.VERSION }}
+          files: |
+            leleledger-${{ env.VERSION }}-linux-x64.tar.gz
+          draft: false
+          prerelease: false
+          generate_release_notes: true

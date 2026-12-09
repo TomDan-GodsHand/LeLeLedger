@@ -1,0 +1,758 @@
+mod accounts;
+mod drawer_pages;
+mod editor;
+mod home;
+mod icons;
+mod stats;
+
+use dioxus::prelude::*;
+
+use crate::api;
+use crate::models::{
+    format_cents, AccountDetailDto, AccountDto, CategoryDto, MonthlySummaryDto, StatsOverviewDto,
+    TagDto, TransactionDto, UserInfo, APP_VERSION,
+};
+use crate::ui::accounts::{
+    AccountDetailView, AccountEditorSheet, AccountsGroupedView, AddAccountSheet,
+};
+use crate::ui::drawer_pages::{CategoriesAndTagsView, PendingInboxView, SettingsPageView};
+use crate::ui::editor::{RefundSheet, TransactionEditorView};
+use crate::ui::home::{format_money_or_mask, TransactionListView};
+use crate::ui::icons::Icon;
+use crate::ui::stats::StatsPageView;
+
+const FAVICON: Asset = asset!("/assets/favicon.png");
+const LOGO: Asset = asset!("/assets/logo.png");
+const MAIN_CSS: Asset = asset!("/assets/main.css");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Home,
+    Accounts,
+    Stats,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawerView {
+    None,
+    Pending,
+    Categories,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn as_attr(self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "auto",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "跟随系统",
+            ThemeMode::Light => "亮色模式",
+            ThemeMode::Dark => "暗色模式",
+        }
+    }
+
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            ThemeMode::Auto => "monitor",
+            ThemeMode::Light => "sun",
+            ThemeMode::Dark => "moon",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemeMode::Auto => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Auto,
+        }
+    }
+}
+
+fn shift_month(mut cur_year: Signal<i32>, mut cur_month: Signal<u32>, delta: i32) {
+    let total = cur_year() * 12 + (cur_month() as i32 - 1) + delta;
+    cur_year.set(total.div_euclid(12));
+    cur_month.set((total.rem_euclid(12) + 1) as u32);
+}
+
+#[component]
+pub fn App() -> Element {
+    let mut theme = use_signal(|| ThemeMode::Auto);
+    let mut current_user = use_signal(|| Option::<UserInfo>::None);
+    let mut auth_checked = use_signal(|| false);
+    let mut has_users = use_signal(|| true);
+
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(exists) = api::has_any_user().await {
+                has_users.set(exists);
+            }
+            if let Ok(user) = api::get_current_user().await {
+                current_user.set(user);
+            }
+            auth_checked.set(true);
+        });
+    });
+
+    rsx! {
+        document::Link { rel: "icon", href: FAVICON }
+        document::Stylesheet { href: MAIN_CSS }
+        div {
+            "data-theme": theme().as_attr(),
+            class: "app-shell",
+            if !auth_checked() {
+                div { class: "auth-wrap",
+                    div { class: "empty-state", "正在加载 LeLeLedger..." }
+                }
+            } else if let Some(user) = current_user() {
+                MainWorkspace {
+                    user,
+                    theme: theme(),
+                    on_toggle_theme: move |_| theme.set(theme().next()),
+                    on_logout: move |_| {
+                        spawn(async move {
+                            let _ = api::logout_user().await;
+                            current_user.set(None);
+                        });
+                    },
+                }
+            } else {
+                AuthPage {
+                    initial_register_mode: !has_users(),
+                    on_authenticated: move |u: UserInfo| {
+                        has_users.set(true);
+                        current_user.set(Some(u));
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn AuthPage(initial_register_mode: bool, on_authenticated: EventHandler<UserInfo>) -> Element {
+    let mut is_register = use_signal(move || initial_register_mode);
+    let mut username = use_signal(String::new);
+    let mut display_name = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut error_msg = use_signal(|| Option::<String>::None);
+    let mut submitting = use_signal(|| false);
+
+    let on_submit = move |ev: FormEvent| {
+        ev.prevent_default();
+        if submitting() {
+            return;
+        }
+        error_msg.set(None);
+        submitting.set(true);
+        let reg = is_register();
+        let u = username();
+        let dn = display_name();
+        let p = password();
+        spawn(async move {
+            let res = if reg {
+                api::register_user(u, dn, p).await
+            } else {
+                api::login_user(u, p).await
+            };
+            submitting.set(false);
+            match res {
+                Ok(user) => on_authenticated.call(user),
+                Err(e) => error_msg.set(Some(e.to_string())),
+            }
+        });
+    };
+
+    rsx! {
+        div { class: "auth-wrap",
+            div { class: "card auth-card",
+                div { class: "auth-brand",
+                    img { src: FAVICON, class: "auth-icon", alt: "LeLeLedger" }
+                    img { src: LOGO, class: "auth-wordmark", alt: "LeLeLedger" }
+                    div { style: "font-size:13px;color:var(--text-muted);",
+                        if is_register() {
+                            "初始化您的个人/家庭记账账号"
+                        } else {
+                            "登录 LeLeLedger 家庭账本"
+                        }
+                    }
+                }
+
+                if let Some(err) = error_msg() {
+                    div { class: "alert-error", "{err}" }
+                }
+
+                form { onsubmit: on_submit,
+                    div { class: "form-group",
+                        label { class: "form-label", "用户名" }
+                        input {
+                            class: "input",
+                            r#type: "text",
+                            placeholder: "请输入用户名",
+                            value: "{username}",
+                            oninput: move |e| username.set(e.value()),
+                            required: true,
+                        }
+                    }
+                    if is_register() {
+                        div { class: "form-group",
+                            label { class: "form-label", "显示昵称（可选）" }
+                            input {
+                                class: "input",
+                                r#type: "text",
+                                placeholder: "例如：自己 / 家人昵称",
+                                value: "{display_name}",
+                                oninput: move |e| display_name.set(e.value()),
+                            }
+                        }
+                    }
+                    div { class: "form-group",
+                        label { class: "form-label", "密码" }
+                        input {
+                            class: "input",
+                            r#type: "password",
+                            placeholder: "至少 6 位密码",
+                            value: "{password}",
+                            oninput: move |e| password.set(e.value()),
+                            required: true,
+                        }
+                    }
+
+                    button {
+                        class: "btn btn-primary btn-block",
+                        r#type: "submit",
+                        disabled: submitting(),
+                        if submitting() {
+                            "提交中..."
+                        } else if is_register() {
+                            "创建账号并进入账本"
+                        } else {
+                            "登录"
+                        }
+                    }
+                }
+
+                div { style: "margin-top:14px;text-align:center;",
+                    button {
+                        class: "icon-btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            error_msg.set(None);
+                            is_register.set(!is_register());
+                        },
+                        if is_register() { "已有账号？去登录" } else { "没有账号？注册新成员" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MainWorkspace(
+    user: UserInfo,
+    theme: ThemeMode,
+    on_toggle_theme: EventHandler<()>,
+    on_logout: EventHandler<()>,
+) -> Element {
+    let default_ledger_id = user.ledgers.first().map(|l| l.id).unwrap_or(1);
+    let mut active_ledger_id = use_signal(move || default_ledger_id);
+    let mut active_tab = use_signal(|| MainTab::Home);
+    let mut drawer_open = use_signal(|| false);
+    let mut drawer_view = use_signal(|| DrawerView::None);
+    let mut hide_amounts = use_signal(|| false);
+
+    let mut cur_year = use_signal(|| 2026i32);
+    let mut cur_month = use_signal(|| 1u32);
+    let mut default_dt_input = use_signal(|| String::from("2026-01-01T12:00"));
+    let mut stats_dim = use_signal(|| String::from("category"));
+
+    let mut summary = use_signal(MonthlySummaryDto::default);
+    let mut transactions = use_signal(Vec::<TransactionDto>::new);
+    let mut pending_txs = use_signal(Vec::<TransactionDto>::new);
+    let mut accounts = use_signal(Vec::<AccountDto>::new);
+    let mut categories = use_signal(Vec::<CategoryDto>::new);
+    let mut tags = use_signal(Vec::<TagDto>::new);
+    let mut stats = use_signal(StatsOverviewDto::default);
+    let mut refresh_nonce = use_signal(|| 0u64);
+
+    // Modals & sub-views
+    let mut show_tx_sheet = use_signal(|| false);
+    let mut editing_tx = use_signal(|| Option::<TransactionDto>::None);
+    let mut preset_account_id = use_signal(|| Option::<i64>::None);
+    let mut show_add_account_sheet = use_signal(|| false);
+    let mut selected_account_id = use_signal(|| Option::<i64>::None);
+    let mut account_detail = use_signal(|| Option::<AccountDetailDto>::None);
+    let mut editing_account = use_signal(|| Option::<AccountDto>::None);
+    let mut refunding_tx = use_signal(|| Option::<TransactionDto>::None);
+
+    use_effect(move || {
+        spawn(async move {
+            if let Ok((y, m, dt_str)) = api::get_server_now_local().await {
+                cur_year.set(y);
+                cur_month.set(m);
+                default_dt_input.set(dt_str);
+                refresh_nonce.set(refresh_nonce() + 1);
+            }
+        });
+    });
+
+    use_effect(move || {
+        let lid = active_ledger_id();
+        let y = cur_year();
+        let m = cur_month();
+        let dim = stats_dim();
+        let _nonce = refresh_nonce();
+        let aid_opt = selected_account_id();
+        spawn(async move {
+            if let Ok(s) = api::get_monthly_summary(lid, y, m).await {
+                summary.set(s);
+            }
+            if let Ok(txs) = api::list_transactions(lid, Some(y), Some(m), None).await {
+                transactions.set(txs);
+            }
+            if let Ok(ptxs) =
+                api::list_transactions(lid, None, None, Some("pending".to_string())).await
+            {
+                pending_txs.set(ptxs);
+            }
+            if let Ok(accs) = api::list_accounts(lid).await {
+                accounts.set(accs);
+            }
+            if let Ok(cats) = api::list_categories(lid).await {
+                categories.set(cats);
+            }
+            if let Ok(tgs) = api::list_tags(lid).await {
+                tags.set(tgs);
+            }
+            if let Ok(st) = api::get_stats_overview(lid, y, m, dim).await {
+                stats.set(st);
+            }
+            if let Some(aid) = aid_opt {
+                if let Ok(detail) = api::get_account_detail(lid, aid).await {
+                    account_detail.set(Some(detail));
+                } else {
+                    account_detail.set(None);
+                    selected_account_id.set(None);
+                }
+            } else {
+                account_detail.set(None);
+            }
+        });
+    });
+
+    let in_account_detail = drawer_view() == DrawerView::None
+        && active_tab() == MainTab::Accounts
+        && selected_account_id().is_some();
+
+    let current_detail_account = account_detail().map(|d| d.account);
+    let home_eye_icon = if hide_amounts() { "eye-off" } else { "eye" };
+
+    let appbar_title = if in_account_detail {
+        current_detail_account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "账户详情".to_string())
+    } else {
+        match drawer_view() {
+            DrawerView::Pending => "自动记账 · 待核对".to_string(),
+            DrawerView::Categories => "分类与标签管理".to_string(),
+            DrawerView::Settings => "系统设置".to_string(),
+            DrawerView::None => match active_tab() {
+                MainTab::Home => "日常账本".to_string(),
+                MainTab::Accounts => "账户".to_string(),
+                MainTab::Stats => "消费统计".to_string(),
+            },
+        }
+    };
+
+    rsx! {
+        header { class: "appbar",
+            div { class: "appbar-inner",
+                div { class: "appbar-left",
+                    if in_account_detail {
+                        button {
+                            class: "menu-btn",
+                            title: "返回账户列表",
+                            onclick: move |_| selected_account_id.set(None),
+                            Icon { name: "arrow-left", size: 20 }
+                        }
+                    } else if drawer_view() != DrawerView::None {
+                        button {
+                            class: "menu-btn",
+                            title: "返回",
+                            onclick: move |_| drawer_view.set(DrawerView::None),
+                            Icon { name: "arrow-left", size: 20 }
+                        }
+                    } else {
+                        button {
+                            class: "menu-btn",
+                            title: "菜单",
+                            onclick: move |_| drawer_open.set(true),
+                            Icon { name: "menu", size: 20 }
+                            if summary().pending_count > 0 {
+                                span { class: "menu-dot" }
+                            }
+                        }
+                    }
+                    if !in_account_detail && drawer_view() == DrawerView::None && active_tab() == MainTab::Home && user.ledgers.len() > 1 {
+                        select {
+                            class: "icon-btn",
+                            style: "font-weight:700;font-size:15px;",
+                            value: "{active_ledger_id}",
+                            onchange: move |e| {
+                                if let Ok(id) = e.value().parse::<i64>() {
+                                    active_ledger_id.set(id);
+                                }
+                            },
+                            for ledger in &user.ledgers {
+                                option { value: "{ledger.id}", "{ledger.name}" }
+                            }
+                        }
+                    } else {
+                        span { class: "appbar-title", "{appbar_title}" }
+                    }
+                }
+
+                div { class: "appbar-actions",
+                    if in_account_detail {
+                        if let Some(acc) = current_detail_account.clone() {
+                            button {
+                                class: "icon-btn",
+                                style: "font-weight:600;",
+                                onclick: move |_| editing_account.set(Some(acc.clone())),
+                                Icon { name: "edit", size: 14 }
+                                "编辑"
+                            }
+                        }
+                    } else if drawer_view() == DrawerView::None && active_tab() == MainTab::Accounts {
+                        button {
+                            class: "icon-circle-btn",
+                            title: "添加账户",
+                            onclick: move |_| show_add_account_sheet.set(true),
+                            Icon { name: "plus", size: 18 }
+                        }
+                    } else if drawer_view() == DrawerView::None && active_tab() == MainTab::Home {
+                        button {
+                            class: "icon-btn",
+                            onclick: move |_| shift_month(cur_year, cur_month, -1),
+                            Icon { name: "chevron-left", size: 15 }
+                        }
+                        span { style: "font-size:13px;font-weight:600;padding:0 2px;",
+                            "{cur_year()}-{cur_month():02}"
+                        }
+                        button {
+                            class: "icon-btn",
+                            onclick: move |_| shift_month(cur_year, cur_month, 1),
+                            Icon { name: "chevron-right", size: 15 }
+                        }
+                    }
+                }
+            }
+        }
+
+        main { class: "container",
+            match drawer_view() {
+                DrawerView::Pending => rsx! {
+                    PendingInboxView {
+                        ledger_id: active_ledger_id(),
+                        pending_txs: pending_txs(),
+                        on_edit: move |tx: TransactionDto| {
+                            editing_tx.set(Some(tx));
+                            preset_account_id.set(None);
+                            show_tx_sheet.set(true);
+                        },
+                        on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
+                    }
+                },
+                DrawerView::Categories => rsx! {
+                    CategoriesAndTagsView {
+                        ledger_id: active_ledger_id(),
+                        categories: categories(),
+                        tags: tags(),
+                        on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
+                    }
+                },
+                DrawerView::Settings => rsx! {
+                    SettingsPageView {
+                        user: user.clone(),
+                        theme,
+                        on_toggle_theme: move |_| on_toggle_theme.call(()),
+                        on_logout: move |_| on_logout.call(()),
+                    }
+                },
+                DrawerView::None => match active_tab() {
+                    MainTab::Home => rsx! {
+                        div { class: "hero-card",
+                            div { class: "hero-top",
+                                span { "本月结余（{cur_year()}年{cur_month():02}月）" }
+                                if summary().refunded_cents > 0 {
+                                    span { "已扣退款 ¥{format_cents(summary().refunded_cents)}" }
+                                }
+                            }
+                            div { class: "hero-amount-row",
+                                div { class: "hero-amount",
+                                    "{format_money_or_mask(summary().balance_cents, hide_amounts())}"
+                                }
+                                button {
+                                    class: "hero-eye-btn",
+                                    title: "显示/隐藏金额",
+                                    onclick: move |_| hide_amounts.set(!hide_amounts()),
+                                    Icon { name: home_eye_icon, size: 17 }
+                                }
+                            }
+                            div { class: "hero-bottom",
+                                span {
+                                    "本月收入"
+                                    strong { "{format_money_or_mask(summary().income_cents, hide_amounts())}" }
+                                }
+                                span {
+                                    "本月支出"
+                                    strong { "{format_money_or_mask(summary().net_expense_cents, hide_amounts())}" }
+                                }
+                            }
+                        }
+
+                        if summary().pending_count > 0 {
+                            div {
+                                class: "pending-banner",
+                                onclick: move |_| drawer_view.set(DrawerView::Pending),
+                                span { style: "display:inline-flex;align-items:center;gap:6px;",
+                                    Icon { name: "bot", size: 16 }
+                                    "有 {summary().pending_count} 笔自动记账待核对"
+                                }
+                                span { style: "display:inline-flex;align-items:center;",
+                                    "去处理"
+                                    Icon { name: "chevron-right", size: 15 }
+                                }
+                            }
+                        }
+
+                        TransactionListView {
+                            transactions: transactions(),
+                            hide_amounts: hide_amounts(),
+                            on_select: move |tx: TransactionDto| {
+                                editing_tx.set(Some(tx));
+                                preset_account_id.set(None);
+                                show_tx_sheet.set(true);
+                            },
+                        }
+                    },
+                    MainTab::Accounts => {
+                        if let Some(detail) = account_detail() {
+                            rsx! {
+                                AccountDetailView {
+                                    detail,
+                                    hide_amounts: hide_amounts(),
+                                    on_select_tx: move |tx: TransactionDto| {
+                                        editing_tx.set(Some(tx));
+                                        preset_account_id.set(None);
+                                        show_tx_sheet.set(true);
+                                    },
+                                    on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                AccountsGroupedView {
+                                    ledger_id: active_ledger_id(),
+                                    accounts: accounts(),
+                                    hide_amounts: hide_amounts(),
+                                    on_toggle_hide: move |_| hide_amounts.set(!hide_amounts()),
+                                    on_open_detail: move |aid: i64| selected_account_id.set(Some(aid)),
+                                    on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
+                                }
+                            }
+                        }
+                    },
+                    MainTab::Stats => rsx! {
+                        StatsPageView {
+                            year: cur_year(),
+                            month: cur_month(),
+                            dimension: stats_dim(),
+                            stats: stats(),
+                            on_prev_month: move |_| shift_month(cur_year, cur_month, -1),
+                            on_next_month: move |_| shift_month(cur_year, cur_month, 1),
+                            on_change_dim: move |d: String| stats_dim.set(d),
+                        }
+                    },
+                },
+            }
+        }
+
+        if drawer_view() == DrawerView::None && (active_tab() == MainTab::Home || in_account_detail) {
+            button {
+                class: "fab-corner",
+                title: "记一笔",
+                onclick: move |_| {
+                    editing_tx.set(None);
+                    preset_account_id.set(if in_account_detail { selected_account_id() } else { None });
+                    show_tx_sheet.set(true);
+                },
+                Icon { name: "plus", size: 24 }
+            }
+        }
+
+        if drawer_view() == DrawerView::None && !in_account_detail {
+            nav { class: "bottom-nav",
+                div { class: "bottom-nav-inner",
+                    button {
+                        class: if active_tab() == MainTab::Home { "nav-item active" } else { "nav-item" },
+                        onclick: move |_| active_tab.set(MainTab::Home),
+                        span { class: "nav-pill", Icon { name: "home", size: 19 } }
+                        span { "明细" }
+                    }
+                    button {
+                        class: if active_tab() == MainTab::Accounts { "nav-item active" } else { "nav-item" },
+                        onclick: move |_| active_tab.set(MainTab::Accounts),
+                        span { class: "nav-pill", Icon { name: "wallet", size: 19 } }
+                        span { "账户" }
+                    }
+                    button {
+                        class: if active_tab() == MainTab::Stats { "nav-item active" } else { "nav-item" },
+                        onclick: move |_| active_tab.set(MainTab::Stats),
+                        span { class: "nav-pill", Icon { name: "pie-chart", size: 19 } }
+                        span { "统计" }
+                    }
+                }
+            }
+        }
+
+        if drawer_open() {
+            div { class: "drawer-backdrop", onclick: move |_| drawer_open.set(false),
+                div { class: "drawer-panel", onclick: move |ev| ev.stop_propagation(),
+                    div { class: "drawer-brand",
+                        img { src: LOGO, class: "brand-logo", alt: "LeLeLedger" }
+                        div { style: "font-size:12px;color:var(--text-muted);margin-top:6px;",
+                            "{user.display_name} · v{APP_VERSION}"
+                        }
+                    }
+
+                    button {
+                        class: "drawer-item",
+                        onclick: move |_| {
+                            drawer_open.set(false);
+                            drawer_view.set(DrawerView::Pending);
+                        },
+                        span { style: "display:inline-flex;align-items:center;gap:10px;",
+                            Icon { name: "bot", size: 17 }
+                            "自动记账 · 待核对"
+                        }
+                        if summary().pending_count > 0 {
+                            span { class: "badge badge-pending", "{summary().pending_count}" }
+                        }
+                    }
+                    button {
+                        class: "drawer-item",
+                        onclick: move |_| {
+                            drawer_open.set(false);
+                            drawer_view.set(DrawerView::Categories);
+                        },
+                        span { style: "display:inline-flex;align-items:center;gap:10px;",
+                            Icon { name: "tag", size: 17 }
+                            "分类与标签管理"
+                        }
+                    }
+
+                    div { class: "drawer-section-title", "外观与系统" }
+                    button {
+                        class: "drawer-item",
+                        onclick: move |_| on_toggle_theme.call(()),
+                        span { style: "display:inline-flex;align-items:center;gap:10px;",
+                            Icon { name: theme.icon_name(), size: 17 }
+                            "{theme.label()}"
+                        }
+                    }
+                    button {
+                        class: "drawer-item",
+                        onclick: move |_| {
+                            drawer_open.set(false);
+                            drawer_view.set(DrawerView::Settings);
+                        },
+                        span { style: "display:inline-flex;align-items:center;gap:10px;",
+                            Icon { name: "settings", size: 17 }
+                            "设置与账号"
+                        }
+                    }
+                }
+            }
+        }
+
+        if show_tx_sheet() {
+            TransactionEditorView {
+                ledger_id: active_ledger_id(),
+                accounts: accounts(),
+                categories: categories(),
+                tags: tags(),
+                default_datetime: default_dt_input(),
+                preset_account_id: preset_account_id(),
+                editing: editing_tx(),
+                on_close: move |_| show_tx_sheet.set(false),
+                on_open_refund: move |orig: TransactionDto| {
+                    show_tx_sheet.set(false);
+                    refunding_tx.set(Some(orig));
+                },
+                on_tags_updated: move |_| refresh_nonce.set(refresh_nonce() + 1),
+                on_saved: move |keep_open: bool| {
+                    if !keep_open {
+                        show_tx_sheet.set(false);
+                    }
+                    refresh_nonce.set(refresh_nonce() + 1);
+                },
+            }
+        }
+
+        if let Some(orig) = refunding_tx() {
+            RefundSheet {
+                ledger_id: active_ledger_id(),
+                orig_tx: orig,
+                accounts: accounts(),
+                default_datetime: default_dt_input(),
+                on_close: move |_| refunding_tx.set(None),
+                on_saved: move |_| {
+                    refunding_tx.set(None);
+                    refresh_nonce.set(refresh_nonce() + 1);
+                },
+            }
+        }
+
+        if let Some(acc) = editing_account() {
+            AccountEditorSheet {
+                account: acc,
+                on_close: move |_| editing_account.set(None),
+                on_deleted_or_archived: move |_| {
+                    editing_account.set(None);
+                    selected_account_id.set(None);
+                    refresh_nonce.set(refresh_nonce() + 1);
+                },
+                on_saved: move |_| {
+                    editing_account.set(None);
+                    refresh_nonce.set(refresh_nonce() + 1);
+                },
+            }
+        }
+
+        if show_add_account_sheet() {
+            AddAccountSheet {
+                ledger_id: active_ledger_id(),
+                on_close: move |_| show_add_account_sheet.set(false),
+                on_saved: move |_| {
+                    show_add_account_sheet.set(false);
+                    refresh_nonce.set(refresh_nonce() + 1);
+                },
+            }
+        }
+    }
+}

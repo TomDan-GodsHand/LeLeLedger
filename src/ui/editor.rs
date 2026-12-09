@@ -1,0 +1,897 @@
+use dioxus::prelude::*;
+
+use crate::api;
+use crate::models::{
+    format_cents, parse_yuan_to_cents, AccountDto, CategoryDto, SaveTransactionInput, TagDto,
+    TransactionDto,
+};
+use crate::ui::icons::{normalize_icon_key, Icon};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrModal {
+    None,
+    DateTime,
+    Tags,
+    Merchant,
+    ConfirmDelete,
+}
+
+fn append_keypad_char(cur: &str, ch: &str) -> String {
+    if ch == "." {
+        if cur.contains('.') {
+            return cur.to_string();
+        }
+        return if cur.is_empty() {
+            "0.".to_string()
+        } else {
+            format!("{cur}.")
+        };
+    }
+    if let Some(idx) = cur.find('.')
+        && cur.len() - idx - 1 >= 2
+    {
+        return cur.to_string();
+    }
+    if cur == "0" {
+        ch.to_string()
+    } else if cur.len() >= 11 {
+        cur.to_string()
+    } else {
+        format!("{cur}{ch}")
+    }
+}
+
+#[component]
+pub fn TransactionEditorView(
+    ledger_id: i64,
+    accounts: Vec<AccountDto>,
+    categories: Vec<CategoryDto>,
+    tags: Vec<TagDto>,
+    default_datetime: String,
+    preset_account_id: Option<i64>,
+    editing: Option<TransactionDto>,
+    on_close: EventHandler<()>,
+    on_open_refund: EventHandler<TransactionDto>,
+    on_tags_updated: EventHandler<()>,
+    on_saved: EventHandler<bool>, // bool: true = keep open for "再记"
+) -> Element {
+    let edit_id = editing.as_ref().map(|t| t.id);
+    let is_edit = edit_id.is_some();
+    let edit_for_refund = editing.clone();
+
+    let init_type = editing
+        .as_ref()
+        .map(|t| t.tx_type.clone())
+        .unwrap_or_else(|| "expense".to_string());
+    let init_amount = editing
+        .as_ref()
+        .map(|t| format_cents(t.amount_cents))
+        .unwrap_or_default();
+    let init_account = editing
+        .as_ref()
+        .and_then(|t| t.account_id)
+        .or(preset_account_id)
+        .or_else(|| accounts.iter().find(|a| !a.is_archived).map(|a| a.id));
+    let init_to_account = editing.as_ref().and_then(|t| t.to_account_id);
+    let init_category = editing
+        .as_ref()
+        .and_then(|t| t.category_id)
+        .or_else(|| {
+            categories
+                .iter()
+                .find(|c| c.kind == "expense")
+                .map(|c| c.id)
+        });
+    let init_dt = editing
+        .as_ref()
+        .map(|t| t.occurred_local.replace(' ', "T"))
+        .unwrap_or_else(|| default_datetime.clone());
+    let init_merchant = editing
+        .as_ref()
+        .map(|t| t.merchant.clone())
+        .unwrap_or_default();
+    let init_note = editing
+        .as_ref()
+        .map(|t| t.note.clone())
+        .unwrap_or_default();
+    let init_include_stats = editing.as_ref().map(|t| t.include_in_stats).unwrap_or(true);
+    let init_tag_ids: Vec<i64> = editing
+        .as_ref()
+        .map(|t| t.tags.iter().map(|tg| tg.id).collect())
+        .unwrap_or_default();
+
+    let mut current_id = use_signal(move || edit_id);
+    let mut tx_type = use_signal(move || init_type);
+    let mut amount_str = use_signal(move || init_amount);
+    let mut account_id = use_signal(move || init_account);
+    let mut to_account_id = use_signal(move || init_to_account);
+    let mut category_id = use_signal(move || init_category);
+    let mut occurred_local = use_signal(move || init_dt);
+    let mut merchant = use_signal(move || init_merchant);
+    let mut note = use_signal(move || init_note);
+    let mut include_in_stats = use_signal(move || init_include_stats);
+    let mut selected_tag_ids = use_signal(move || init_tag_ids);
+    let mut new_tag_input = use_signal(String::new);
+
+    let mut show_keypad = use_signal(move || !is_edit);
+    let mut active_modal = use_signal(|| AttrModal::None);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut saving = use_signal(|| false);
+
+    let filtered_cats: Vec<CategoryDto> = categories
+        .iter()
+        .filter(|c| {
+            let need = if tx_type() == "income" {
+                "income"
+            } else {
+                "expense"
+            };
+            c.kind == need
+        })
+        .cloned()
+        .collect();
+
+    let current_cat = categories
+        .iter()
+        .find(|c| Some(c.id) == category_id())
+        .cloned();
+
+    let amount_color_class = match tx_type().as_str() {
+        "expense" => "editor-amount-display amt-expense",
+        "income" | "refund" => "editor-amount-display amt-income",
+        _ => "editor-amount-display amt-transfer",
+    };
+
+    let selected_tag_names: Vec<String> = tags
+        .iter()
+        .filter(|t| selected_tag_ids().contains(&t.id))
+        .map(|t| format!("#{}", t.name))
+        .collect();
+
+    let dt_display = occurred_local().replace('T', " ");
+    let date_part = dt_display
+        .split(' ')
+        .next()
+        .map(|d| if d.len() >= 10 { &d[5..10] } else { d })
+        .unwrap_or("今天")
+        .to_string();
+    let time_part = dt_display
+        .split(' ')
+        .nth(1)
+        .unwrap_or("00:00")
+        .chars()
+        .take(5)
+        .collect::<String>();
+
+    let refund_of_id = editing.as_ref().and_then(|t| t.refund_of_transaction_id);
+    let first_income_cat_id = categories.iter().find(|c| c.kind == "income").map(|c| c.id);
+    let first_expense_cat_id = categories.iter().find(|c| c.kind == "expense").map(|c| c.id);
+
+    let do_save = use_callback(move |keep_for_next: bool| {
+        if saving() {
+            return;
+        }
+        err_msg.set(None);
+        let cents = match parse_yuan_to_cents(&amount_str()) {
+            Ok(v) if v > 0 => v,
+            Ok(_) => {
+                err_msg.set(Some("金额必须大于 0".to_string()));
+                return;
+            }
+            Err(e) => {
+                err_msg.set(Some(e));
+                return;
+            }
+        };
+
+        let ttype = tx_type();
+        let input = SaveTransactionInput {
+            id: current_id(),
+            ledger_id,
+            account_id: account_id(),
+            to_account_id: if ttype == "transfer" {
+                to_account_id()
+            } else {
+                None
+            },
+            category_id: if ttype == "transfer" {
+                None
+            } else {
+                category_id()
+            },
+            tx_type: ttype,
+            amount_cents: cents,
+            occurred_local: occurred_local(),
+            merchant: merchant(),
+            note: note(),
+            include_in_stats: include_in_stats(),
+            tag_ids: selected_tag_ids(),
+            refund_of_transaction_id: refund_of_id,
+        };
+
+        saving.set(true);
+        let reset_dt = default_datetime.clone();
+        spawn(async move {
+            let res = api::save_transaction(input).await;
+            saving.set(false);
+            match res {
+                Ok(_) => {
+                    if keep_for_next {
+                        current_id.set(None);
+                        amount_str.set(String::new());
+                        merchant.set(String::new());
+                        note.set(String::new());
+                        occurred_local.set(reset_dt);
+                        show_keypad.set(true);
+                        on_saved.call(true);
+                    } else {
+                        on_saved.call(false);
+                    }
+                }
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+        });
+    });
+
+    rsx! {
+        div { class: "editor-fullscreen",
+            div { class: "editor-shell",
+                // Top bar
+                div { class: "editor-topbar",
+                    button {
+                        class: "menu-btn",
+                        r#type: "button",
+                        onclick: move |_| on_close.call(()),
+                        Icon { name: "arrow-left", size: 20 }
+                    }
+                    span { style: "font-size:15px;font-weight:700;",
+                        if current_id().is_some() { "账单详情" } else { "记一笔" }
+                    }
+                    button {
+                        class: "icon-btn",
+                        r#type: "button",
+                        style: "font-size:12px;",
+                        onclick: move |_| show_keypad.set(!show_keypad()),
+                        if show_keypad() { "收起键盘" } else { "数字键盘" }
+                    }
+                }
+
+                // Type Tabs (Expense / Income / Transfer; Refund shown when editing a refund)
+                div { class: "editor-type-tabs",
+                    for (code, label) in [
+                        ("expense", "支出"),
+                        ("income", "收入"),
+                        ("transfer", "转账/还款"),
+                    ] {
+                        button {
+                            r#type: "button",
+                            class: if tx_type() == code { "editor-type-tab active" } else { "editor-type-tab" },
+                            onclick: move |_| {
+                                tx_type.set(code.to_string());
+                                if code == "income" {
+                                    if let Some(first_id) = first_income_cat_id {
+                                        category_id.set(Some(first_id));
+                                    }
+                                } else if code == "expense"
+                                    && let Some(first_id) = first_expense_cat_id
+                                {
+                                    category_id.set(Some(first_id));
+                                }
+                            },
+                            "{label}"
+                        }
+                    }
+                    if tx_type() == "refund" {
+                        button { r#type: "button", class: "editor-type-tab active", "退款" }
+                    }
+                }
+
+                // Main Scrollable Body
+                div { class: "editor-body",
+                    if let Some(err) = err_msg() {
+                        div { class: "alert-error", "{err}" }
+                    }
+
+                    // Primary Category + Amount Display
+                    div {
+                        class: "editor-amount-bar",
+                        onclick: move |_| show_keypad.set(true),
+                        div { class: "editor-cat-badge",
+                            if tx_type() == "transfer" {
+                                div { class: "tx-icon", style: "width:34px;height:34px;color:var(--transfer);",
+                                    Icon { name: "arrow-left-right", size: 17 }
+                                }
+                                span { "账户互转" }
+                            } else if let Some(ref c) = current_cat {
+                                div { class: "tx-icon", style: "width:34px;height:34px;color:{c.color};",
+                                    Icon { name: normalize_icon_key(&c.icon), size: 17 }
+                                }
+                                span { "{c.name}" }
+                            } else {
+                                div { class: "tx-icon", style: "width:34px;height:34px;color:var(--primary);",
+                                    Icon { name: "bookmark", size: 17 }
+                                }
+                                span { "未分类" }
+                            }
+                        }
+                        div { class: "{amount_color_class}",
+                            if amount_str().is_empty() { "0.00" } else { "{amount_str}" }
+                        }
+                    }
+
+                    // Quick Category Pill Grid
+                    if tx_type() != "transfer" {
+                        div { class: "cat-pill-grid",
+                            for cat in filtered_cats {
+                                {
+                                    let cid = cat.id;
+                                    let selected = category_id() == Some(cid);
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            key: "{cid}",
+                                            class: if selected { "cat-pill selected" } else { "cat-pill" },
+                                            onclick: move |_| category_id.set(Some(cid)),
+                                            "{cat.name}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Account Row(s)
+                    div { class: "editor-row",
+                        span { style: "color:var(--text-muted);flex-shrink:0;",
+                            if tx_type() == "transfer" {
+                                "转出账户"
+                            } else if tx_type() == "income" || tx_type() == "refund" {
+                                "收款账户"
+                            } else {
+                                "付款账户"
+                            }
+                        }
+                        select {
+                            class: "select",
+                            style: "width:auto;min-width:160px;padding:6px 10px;font-size:14px;border:none;background:var(--surface-muted);text-align:right;",
+                            value: "{account_id().map(|v| v.to_string()).unwrap_or_default()}",
+                            onchange: move |e| account_id.set(e.value().parse::<i64>().ok()),
+                            option { value: "", "未指定" }
+                            for acc in accounts.iter().filter(|a| !a.is_archived || account_id() == Some(a.id)) {
+                                option { value: "{acc.id}",
+                                    if acc.is_archived { "{acc.name}（已归档）" } else { "{acc.name}" }
+                                }
+                            }
+                        }
+                    }
+
+                    if tx_type() == "transfer" {
+                        div { class: "editor-row",
+                            span { style: "color:var(--text-muted);flex-shrink:0;", "转入/还款账户" }
+                            select {
+                                class: "select",
+                                style: "width:auto;min-width:160px;padding:6px 10px;font-size:14px;border:none;background:var(--surface-muted);text-align:right;",
+                                value: "{to_account_id().map(|v| v.to_string()).unwrap_or_default()}",
+                                onchange: move |e| to_account_id.set(e.value().parse::<i64>().ok()),
+                                option { value: "", "请选择" }
+                                for acc in accounts.iter().filter(|a| !a.is_archived || to_account_id() == Some(a.id)) {
+                                    option { value: "{acc.id}",
+                                        if acc.is_archived { "{acc.name}（已归档）" } else { "{acc.name}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Multi-line Note input (fits full bank SMS cleanly)
+                    textarea {
+                        class: "editor-note-input",
+                        rows: 2,
+                        placeholder: "备注...（可记录详情或保留银行动账短信原文）",
+                        value: "{note}",
+                        onfocus: move |_| show_keypad.set(false),
+                        oninput: move |e| note.set(e.value()),
+                    }
+
+                    // Compact Attribute Pills (2-row responsive wrap)
+                    div { class: "attr-pills",
+                        button {
+                            r#type: "button",
+                            class: "attr-pill",
+                            onclick: move |_| active_modal.set(AttrModal::DateTime),
+                            Icon { name: "calendar", size: 13 }
+                            "{date_part}"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "attr-pill",
+                            onclick: move |_| active_modal.set(AttrModal::DateTime),
+                            Icon { name: "clock", size: 13 }
+                            "{time_part}"
+                        }
+                        button {
+                            r#type: "button",
+                            class: if selected_tag_names.is_empty() { "attr-pill" } else { "attr-pill active" },
+                            onclick: move |_| active_modal.set(AttrModal::Tags),
+                            Icon { name: "tag", size: 13 }
+                            if selected_tag_names.is_empty() {
+                                "无标签"
+                            } else {
+                                "{selected_tag_names.join(\" \")}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: if merchant().trim().is_empty() { "attr-pill" } else { "attr-pill active" },
+                            onclick: move |_| active_modal.set(AttrModal::Merchant),
+                            Icon { name: "store", size: 13 }
+                            if merchant().trim().is_empty() {
+                                "无商家"
+                            } else {
+                                "{merchant}"
+                            }
+                        }
+                        if let Some(orig) = edit_for_refund.clone() {
+                            if orig.tx_type == "expense" && current_id().is_some() {
+                                button {
+                                    r#type: "button",
+                                    class: if orig.refunded_cents > 0 { "attr-pill success" } else { "attr-pill" },
+                                    onclick: move |_| on_open_refund.call(orig.clone()),
+                                    Icon { name: "rotate-ccw", size: 13 }
+                                    if orig.refunded_cents > 0 {
+                                        "已退 ¥{format_cents(orig.refunded_cents)}"
+                                    } else {
+                                        "无退款"
+                                    }
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: if include_in_stats() { "attr-pill active" } else { "attr-pill" },
+                            onclick: move |_| include_in_stats.set(!include_in_stats()),
+                            Icon { name: "sliders", size: 13 }
+                            if include_in_stats() { "计入收支" } else { "不计入收支" }
+                        }
+                    }
+                }
+
+                // Bottom Bar: Custom Keypad (new / amount editing) OR 4-Action Edit Bar
+                if show_keypad() {
+                    div { class: "keypad-grid",
+                        for digit in ["1", "2", "3"] {
+                            button {
+                                r#type: "button",
+                                class: "key-btn",
+                                onclick: move |_| amount_str.set(append_keypad_char(&amount_str(), digit)),
+                                "{digit}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "key-btn key-muted",
+                            onclick: move |_| {
+                                let mut s = amount_str();
+                                s.pop();
+                                amount_str.set(s);
+                            },
+                            Icon { name: "backspace", size: 19 }
+                        }
+
+                        for digit in ["4", "5", "6"] {
+                            button {
+                                r#type: "button",
+                                class: "key-btn",
+                                onclick: move |_| amount_str.set(append_keypad_char(&amount_str(), digit)),
+                                "{digit}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "key-btn key-muted",
+                            disabled: saving(),
+                            onclick: move |_| do_save.call(true),
+                            "再记"
+                        }
+
+                        for digit in ["7", "8", "9"] {
+                            button {
+                                r#type: "button",
+                                class: "key-btn",
+                                onclick: move |_| amount_str.set(append_keypad_char(&amount_str(), digit)),
+                                "{digit}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "key-btn key-primary",
+                            disabled: saving(),
+                            onclick: move |_| do_save.call(false),
+                            if saving() { "..." } else { "保存" }
+                        }
+
+                        button {
+                            r#type: "button",
+                            class: "key-btn key-muted",
+                            onclick: move |_| amount_str.set(String::new()),
+                            "清零"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "key-btn",
+                            onclick: move |_| amount_str.set(append_keypad_char(&amount_str(), "0")),
+                            "0"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "key-btn",
+                            onclick: move |_| amount_str.set(append_keypad_char(&amount_str(), ".")),
+                            "."
+                        }
+                    }
+                } else {
+                    div { class: "edit-action-bar",
+                        if current_id().is_some() {
+                            button {
+                                r#type: "button",
+                                class: "edit-action-btn danger",
+                                onclick: move |_| active_modal.set(AttrModal::ConfirmDelete),
+                                "删除"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "edit-action-btn",
+                                onclick: move |_| {
+                                    current_id.set(None);
+                                    err_msg.set(None);
+                                    show_keypad.set(true);
+                                },
+                                "复制"
+                            }
+                        } else {
+                            div {}
+                            div {}
+                        }
+                        button {
+                            r#type: "button",
+                            class: "edit-action-btn",
+                            disabled: saving(),
+                            onclick: move |_| do_save.call(true),
+                            "再记"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "edit-action-btn save",
+                            disabled: saving(),
+                            onclick: move |_| do_save.call(false),
+                            if saving() { "保存中..." } else { "保存" }
+                        }
+                    }
+                }
+            }
+
+            // Sub-modals for compact attribute pills
+            match active_modal() {
+                AttrModal::None => rsx! {},
+                AttrModal::DateTime => rsx! {
+                    div { class: "sheet-backdrop", onclick: move |_| active_modal.set(AttrModal::None),
+                        div { class: "sheet-panel", onclick: move |ev| ev.stop_propagation(),
+                            div { class: "sheet-header",
+                                h3 { class: "sheet-title", "选择日期与时间" }
+                                button { class: "icon-btn", r#type: "button", onclick: move |_| active_modal.set(AttrModal::None), "完成" }
+                            }
+                            input {
+                                class: "input",
+                                r#type: "datetime-local",
+                                value: "{occurred_local}",
+                                oninput: move |e| occurred_local.set(e.value()),
+                            }
+                        }
+                    }
+                },
+                AttrModal::Merchant => rsx! {
+                    div { class: "sheet-backdrop", onclick: move |_| active_modal.set(AttrModal::None),
+                        div { class: "sheet-panel", onclick: move |ev| ev.stop_propagation(),
+                            div { class: "sheet-header",
+                                h3 { class: "sheet-title", "设置商家" }
+                                button { class: "icon-btn", r#type: "button", onclick: move |_| active_modal.set(AttrModal::None), "完成" }
+                            }
+                            input {
+                                class: "input",
+                                placeholder: "如：中国石化 / 美团外卖 / 京东",
+                                value: "{merchant}",
+                                oninput: move |e| merchant.set(e.value()),
+                            }
+                        }
+                    }
+                },
+                AttrModal::Tags => rsx! {
+                    div { class: "sheet-backdrop", onclick: move |_| active_modal.set(AttrModal::None),
+                        div { class: "sheet-panel", onclick: move |ev| ev.stop_propagation(),
+                            div { class: "sheet-header",
+                                h3 { class: "sheet-title", "选择或新建标签" }
+                                button { class: "icon-btn", r#type: "button", onclick: move |_| active_modal.set(AttrModal::None), "完成" }
+                            }
+                            div { style: "display:flex;gap:8px;margin-bottom:12px;",
+                                input {
+                                    class: "input",
+                                    placeholder: "输入新标签（如：微信 / 出差）",
+                                    value: "{new_tag_input}",
+                                    oninput: move |e| new_tag_input.set(e.value()),
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-primary",
+                                    style: "flex-shrink:0;",
+                                    onclick: move |_| {
+                                        let name = new_tag_input();
+                                        if name.trim().is_empty() {
+                                            return;
+                                        }
+                                        spawn(async move {
+                                            if let Ok(created) = api::create_tag(ledger_id, name).await {
+                                                let mut cur = selected_tag_ids();
+                                                if !cur.contains(&created.id) {
+                                                    cur.push(created.id);
+                                                    selected_tag_ids.set(cur);
+                                                }
+                                                new_tag_input.set(String::new());
+                                                on_tags_updated.call(());
+                                            }
+                                        });
+                                    },
+                                    "添加"
+                                }
+                            }
+                            div { style: "display:flex;flex-wrap:wrap;gap:8px;",
+                                for tg in &tags {
+                                    {
+                                        let tid = tg.id;
+                                        let is_sel = selected_tag_ids().contains(&tid);
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                key: "{tid}",
+                                                class: if is_sel { "attr-pill active" } else { "attr-pill" },
+                                                onclick: move |_| {
+                                                    let mut cur = selected_tag_ids();
+                                                    if let Some(pos) = cur.iter().position(|x| *x == tid) {
+                                                        cur.remove(pos);
+                                                    } else {
+                                                        cur.push(tid);
+                                                    }
+                                                    selected_tag_ids.set(cur);
+                                                },
+                                                "#{tg.name}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                AttrModal::ConfirmDelete => rsx! {
+                    div { class: "sheet-backdrop", onclick: move |_| active_modal.set(AttrModal::None),
+                        div { class: "sheet-panel", onclick: move |ev| ev.stop_propagation(),
+                            div { class: "sheet-header",
+                                h3 { class: "sheet-title", "确认删除这笔账单？" }
+                            }
+                            p { style: "font-size:14px;color:var(--text-muted);margin:0 0 14px;",
+                                "删除后将自动还原对应账户余额与月度统计，且无法撤销。"
+                            }
+                            div { class: "btn-row",
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-secondary",
+                                    style: "flex:1;",
+                                    onclick: move |_| active_modal.set(AttrModal::None),
+                                    "取消"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-danger",
+                                    style: "flex:1;",
+                                    onclick: move |_| {
+                                        if let Some(id) = current_id() {
+                                            active_modal.set(AttrModal::None);
+                                            spawn(async move {
+                                                if api::delete_transaction(ledger_id, id).await.is_ok() {
+                                                    on_saved.call(false);
+                                                }
+                                            });
+                                        }
+                                    },
+                                    "确认删除"
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[component]
+pub fn RefundSheet(
+    ledger_id: i64,
+    orig_tx: TransactionDto,
+    accounts: Vec<AccountDto>,
+    default_datetime: String,
+    on_close: EventHandler<()>,
+    on_saved: EventHandler<()>,
+) -> Element {
+    let orig_id = orig_tx.id;
+    let orig_amount = orig_tx.amount_cents;
+    let orig_refunded = orig_tx.refunded_cents;
+    let remaining_cents = (orig_amount - orig_refunded).max(0);
+    let default_refund_cents = if remaining_cents > 0 {
+        remaining_cents
+    } else {
+        orig_amount
+    };
+    let default_refund_str = format_cents(default_refund_cents);
+    let full_refund_str = format_cents(default_refund_cents);
+    let orig_cat_id = orig_tx.category_id;
+    let orig_acc_id = orig_tx.account_id;
+    let orig_merchant = if !orig_tx.merchant.is_empty() {
+        orig_tx.merchant.clone()
+    } else {
+        orig_tx
+            .category_name
+            .clone()
+            .unwrap_or_else(|| "支出退款".to_string())
+    };
+    let default_note = format!("退款: {}", orig_merchant);
+    let default_to_acc_id =
+        orig_acc_id.or_else(|| accounts.iter().find(|a| !a.is_archived).map(|a| a.id));
+
+    let mut amount_str = use_signal(move || default_refund_str);
+    let mut to_account_id = use_signal(move || default_to_acc_id);
+    let mut occurred_local = use_signal(move || default_datetime);
+    let mut note = use_signal(move || default_note);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut saving = use_signal(|| false);
+
+    let on_submit = move |ev: FormEvent| {
+        ev.prevent_default();
+        if saving() {
+            return;
+        }
+        err_msg.set(None);
+        let cents = match parse_yuan_to_cents(&amount_str()) {
+            Ok(v) if v > 0 => v,
+            Ok(_) => {
+                err_msg.set(Some("退款金额必须大于 0".to_string()));
+                return;
+            }
+            Err(e) => {
+                err_msg.set(Some(e));
+                return;
+            }
+        };
+
+        let input = SaveTransactionInput {
+            id: None,
+            ledger_id,
+            account_id: to_account_id(),
+            to_account_id: None,
+            category_id: orig_cat_id,
+            tx_type: "refund".to_string(),
+            amount_cents: cents,
+            occurred_local: occurred_local(),
+            merchant: orig_merchant.clone(),
+            note: note(),
+            include_in_stats: true,
+            tag_ids: vec![],
+            refund_of_transaction_id: Some(orig_id),
+        };
+        saving.set(true);
+        spawn(async move {
+            let res = api::save_transaction(input).await;
+            saving.set(false);
+            match res {
+                Ok(_) => on_saved.call(()),
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+        });
+    };
+
+    rsx! {
+        div { class: "sheet-backdrop", onclick: move |_| on_close.call(()),
+            div { class: "sheet-panel", onclick: move |ev| ev.stop_propagation(),
+                div { class: "sheet-header",
+                    h3 { class: "sheet-title", "退款" }
+                    button { class: "icon-btn", r#type: "button", onclick: move |_| on_close.call(()),
+                        Icon { name: "x", size: 16 }
+                    }
+                }
+
+                div { style: "text-align:center;margin-bottom:16px;",
+                    div { style: "font-size:13px;color:var(--text-muted);margin-bottom:6px;",
+                        "退款金额（原账单 ¥{format_cents(orig_amount)}"
+                        if orig_refunded > 0 {
+                            "，已退 ¥{format_cents(orig_refunded)}"
+                        }
+                        "）"
+                    }
+                    input {
+                        class: "input amount-input",
+                        style: "text-align:center;font-size:32px;padding:12px;",
+                        r#type: "text",
+                        inputmode: "decimal",
+                        placeholder: "0.00",
+                        value: "{amount_str}",
+                        oninput: move |e| amount_str.set(e.value()),
+                        required: true,
+                    }
+                    div { style: "display:flex;justify-content:center;gap:8px;margin-top:8px;",
+                        button {
+                            r#type: "button",
+                            class: "icon-btn",
+                            style: "font-size:12px;",
+                            onclick: move |_| amount_str.set(full_refund_str.clone()),
+                            "全额/剩余"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "icon-btn",
+                            style: "font-size:12px;",
+                            onclick: move |_| amount_str.set(String::new()),
+                            "清空"
+                        }
+                    }
+                }
+
+                if let Some(err) = err_msg() {
+                    div { class: "alert-error", "{err}" }
+                }
+
+                form { onsubmit: on_submit,
+                    div { class: "form-group",
+                        label { class: "form-label", "转入账户（默认原支付账户，支持退回其他账户）" }
+                        select {
+                            class: "select",
+                            value: "{to_account_id().map(|v| v.to_string()).unwrap_or_default()}",
+                            onchange: move |e| to_account_id.set(e.value().parse::<i64>().ok()),
+                            option { value: "", "未指定" }
+                            for acc in accounts.iter().filter(|a| !a.is_archived || to_account_id() == Some(a.id)) {
+                                option { value: "{acc.id}",
+                                    if acc.is_archived { "{acc.name}（已归档）" } else { "{acc.name}" }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "form-group",
+                        label { class: "form-label", "退款时间" }
+                        input {
+                            class: "input",
+                            r#type: "datetime-local",
+                            value: "{occurred_local}",
+                            oninput: move |e| occurred_local.set(e.value()),
+                        }
+                    }
+
+                    div { class: "form-group",
+                        label { class: "form-label", "备注" }
+                        input {
+                            class: "input",
+                            placeholder: "可选退款备注",
+                            value: "{note}",
+                            oninput: move |e| note.set(e.value()),
+                        }
+                    }
+
+                    div { class: "btn-row",
+                        button { r#type: "button", class: "btn btn-secondary", style: "flex:1;", onclick: move |_| on_close.call(()), "取消" }
+                        button { r#type: "submit", class: "btn btn-primary", style: "flex:1;", disabled: saving(),
+                            if saving() { "保存中..." } else { "保存退款" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

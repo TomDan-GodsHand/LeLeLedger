@@ -1,0 +1,295 @@
+use serde::{Deserialize, Serialize};
+
+pub const APP_VERSION: &str = match option_env!("LELELEDGER_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserInfo {
+    pub id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub timezone: String,
+    pub is_admin: bool,
+    pub ledgers: Vec<LedgerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerInfo {
+    pub id: i64,
+    pub name: String,
+    pub currency: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountDto {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub name: String,
+    pub account_type: String,
+    pub last4: Option<String>,
+    pub alias: Option<String>,
+    pub currency: String,
+    pub initial_balance_cents: i64,
+    pub current_balance_cents: i64,
+    pub credit_limit_cents: Option<i64>,
+    pub tx_count: i64,
+    pub is_archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateAccountInput {
+    pub ledger_id: i64,
+    pub name: String,
+    pub account_type: String,
+    pub last4: Option<String>,
+    pub initial_balance_cents: i64,
+    pub credit_limit_cents: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpdateAccountInput {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub name: String,
+    pub account_type: String,
+    pub last4: Option<String>,
+    pub initial_balance_cents: i64,
+    pub credit_limit_cents: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CategoryDto {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub icon: String,
+    pub color: String,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateCategoryInput {
+    pub ledger_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub icon: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TagDto {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub name: String,
+    pub color: String,
+    pub is_pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TransactionDto {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub account_id: Option<i64>,
+    pub account_name: Option<String>,
+    pub to_account_id: Option<i64>,
+    pub to_account_name: Option<String>,
+    pub category_id: Option<i64>,
+    pub category_name: Option<String>,
+    pub category_icon: Option<String>,
+    pub category_color: Option<String>,
+    pub tx_type: String,
+    pub amount_cents: i64,
+    pub refunded_cents: i64,
+    pub currency: String,
+    /// Formatted in user local timezone: YYYY-MM-DD HH:MM
+    pub occurred_local: String,
+    /// Date key in user local timezone: YYYY-MM-DD
+    pub occurred_date: String,
+    /// UTC RFC 3339 string
+    pub occurred_at_utc: String,
+    pub merchant: String,
+    pub note: String,
+    pub created_by_name: String,
+    pub source: String,
+    pub status: String,
+    pub include_in_stats: bool,
+    pub tags: Vec<TagDto>,
+    pub refund_of_transaction_id: Option<i64>,
+    pub possible_duplicate_of: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SaveTransactionInput {
+    pub id: Option<i64>,
+    pub ledger_id: i64,
+    pub account_id: Option<i64>,
+    pub to_account_id: Option<i64>,
+    pub category_id: Option<i64>,
+    pub tx_type: String,
+    pub amount_cents: i64,
+    /// User local datetime string: "YYYY-MM-DDTHH:MM" or "YYYY-MM-DD HH:MM"
+    pub occurred_local: String,
+    pub merchant: String,
+    pub note: String,
+    pub include_in_stats: bool,
+    pub tag_ids: Vec<i64>,
+    pub refund_of_transaction_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MonthlySummaryDto {
+    pub year: i32,
+    pub month: u32,
+    pub gross_expense_cents: i64,
+    pub refunded_cents: i64,
+    pub net_expense_cents: i64,
+    pub income_cents: i64,
+    pub balance_cents: i64,
+    pub pending_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatsSliceDto {
+    pub label: String,
+    pub amount_cents: i64,
+    pub color: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonthlyTrendPointDto {
+    pub year: i32,
+    pub month: u32,
+    pub label: String,
+    pub expense_cents: i64,
+    pub income_cents: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct StatsOverviewDto {
+    pub year: i32,
+    pub month: u32,
+    pub expense_total_cents: i64,
+    pub expense_count: i64,
+    pub daily_avg_expense_cents: i64,
+    pub income_total_cents: i64,
+    pub income_count: i64,
+    pub expense_slices: Vec<StatsSliceDto>,
+    pub income_slices: Vec<StatsSliceDto>,
+    pub trend: Vec<MonthlyTrendPointDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountTxEntryDto {
+    pub tx: TransactionDto,
+    pub signed_delta_cents: i64,
+    pub balance_after_cents: i64,
+    pub year_month: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountDetailDto {
+    pub account: AccountDto,
+    pub total_inflow_cents: i64,
+    pub total_outflow_cents: i64,
+    pub entries: Vec<AccountTxEntryDto>,
+}
+
+/// Format integer cents as display string, e.g. 12345 -> "123.45", -50 -> "-0.50".
+pub fn format_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{}{}.{:02}", sign, abs / 100, abs % 100)
+}
+
+/// Parse decimal yuan string (e.g. "35.5", "100", "0.01") into integer cents without using f64.
+pub fn parse_yuan_to_cents(input: &str) -> Result<i64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("请输入金额".into());
+    }
+    let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+
+    let parts: Vec<&str> = body.split('.').collect();
+    if parts.len() > 2 {
+        return Err("金额格式不正确".into());
+    }
+
+    let yuan_str = parts[0];
+    if yuan_str.is_empty() || !yuan_str.chars().all(|c| c.is_ascii_digit()) {
+        return Err("金额格式不正确".into());
+    }
+    let yuan: i64 = yuan_str
+        .parse()
+        .map_err(|_| "金额超出范围".to_string())?;
+
+    let cents_part: i64 = if parts.len() == 2 {
+        let frac = parts[1];
+        if !frac.chars().all(|c| c.is_ascii_digit()) || frac.len() > 2 {
+            return Err("小数位最多支持两位（分）".into());
+        }
+        match frac.len() {
+            0 => 0,
+            1 => frac.parse::<i64>().unwrap_or(0) * 10,
+            2 => frac.parse::<i64>().unwrap_or(0),
+            _ => unreachable!(),
+        }
+    } else {
+        0
+    };
+
+    let total = yuan
+        .checked_mul(100)
+        .and_then(|v| v.checked_add(cents_part))
+        .ok_or_else(|| "金额超出范围".to_string())?;
+
+    Ok(if neg { -total } else { total })
+}
+
+pub fn account_type_label(t: &str) -> &'static str {
+    match t {
+        "debit_card" => "储蓄卡",
+        "credit_card" => "信用卡",
+        "alipay" => "支付宝",
+        "wechat" => "微信",
+        "cash" => "现金",
+        _ => "其他",
+    }
+}
+
+pub fn tx_type_label(t: &str) -> &'static str {
+    match t {
+        "expense" => "支出",
+        "income" => "收入",
+        "transfer" => "转账/还款",
+        "refund" => "退款",
+        _ => "其他",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_and_format_cents() {
+        assert_eq!(parse_yuan_to_cents("35").unwrap(), 3500);
+        assert_eq!(parse_yuan_to_cents("35.5").unwrap(), 3550);
+        assert_eq!(parse_yuan_to_cents("0.01").unwrap(), 1);
+        assert_eq!(parse_yuan_to_cents("-12.34").unwrap(), -1234);
+        assert!(parse_yuan_to_cents("12.345").is_err());
+        assert!(parse_yuan_to_cents("abc").is_err());
+        assert_eq!(format_cents(3550), "35.50");
+        assert_eq!(format_cents(-5), "-0.05");
+    }
+}

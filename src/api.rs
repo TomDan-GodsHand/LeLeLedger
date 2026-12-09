@@ -1,0 +1,384 @@
+use dioxus::prelude::*;
+
+use crate::models::{
+    AccountDetailDto, AccountDto, CategoryDto, CreateAccountInput, CreateCategoryInput,
+    MonthlySummaryDto, SaveTransactionInput, StatsOverviewDto, TagDto, TransactionDto,
+    UpdateAccountInput, UserInfo,
+};
+
+#[server]
+pub async fn has_any_user() -> Result<bool, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM users")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    Ok(cnt > 0)
+}
+
+#[server]
+pub async fn get_current_user() -> Result<Option<UserInfo>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    crate::server::auth::get_authenticated_user(pool)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn register_user(
+    username: String,
+    display_name: String,
+    password: String,
+) -> Result<UserInfo, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let username = username.trim().to_lowercase();
+    let display_name = if display_name.trim().is_empty() {
+        username.clone()
+    } else {
+        display_name.trim().to_string()
+    };
+
+    if username.len() < 2 {
+        return Err(ServerFnError::new("用户名至少需要 2 个字符"));
+    }
+    if password.len() < 6 {
+        return Err(ServerFnError::new("密码至少需要 6 位"));
+    }
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM users")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+    let is_admin = if user_count == 0 { 1 } else { 0 };
+    let password_hash = crate::server::auth::hash_password(&password).map_err(ServerFnError::new)?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let res = sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash, timezone, is_admin, created_at, updated_at) VALUES (?, ?, ?, 'Asia/Shanghai', ?, ?, ?)",
+    )
+    .bind(&username)
+    .bind(&display_name)
+    .bind(&password_hash)
+    .bind(is_admin)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| ServerFnError::new("用户名已存在或注册失败"))?;
+
+    let user_id = res.last_insert_rowid();
+    crate::server::auth::seed_default_ledger_for_user(pool, user_id)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    let raw_token = crate::server::auth::create_session(pool, user_id)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::auth::set_session_cookie_in_ctx(&raw_token);
+
+    crate::server::auth::load_user_info(pool, user_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn login_user(username: String, password: String) -> Result<UserInfo, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let username = username.trim().to_lowercase();
+
+    let row = sqlx::query("SELECT id, password_hash FROM users WHERE username = ?")
+        .bind(&username)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+
+    let Some(row) = row else {
+        return Err(ServerFnError::new("用户名或密码错误"));
+    };
+
+    use sqlx::Row;
+    let user_id: i64 = row.get("id");
+    let hash: String = row.get("password_hash");
+    if !crate::server::auth::verify_password(&password, &hash) {
+        return Err(ServerFnError::new("用户名或密码错误"));
+    }
+
+    let raw_token = crate::server::auth::create_session(pool, user_id)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::auth::set_session_cookie_in_ctx(&raw_token);
+
+    crate::server::auth::load_user_info(pool, user_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn logout_user() -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    if let Some(raw_token) = crate::server::auth::extract_session_token_from_ctx() {
+        let token_hash = crate::server::auth::sha256_hex(&raw_token);
+        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(pool)
+            .await;
+    }
+    crate::server::auth::clear_session_cookie_in_ctx();
+    Ok(())
+}
+
+#[server]
+pub async fn get_server_now_local() -> Result<(i32, u32, String), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    let (y, m) = crate::server::ledger::current_local_year_month(&user.timezone);
+    let dt_str = crate::server::ledger::current_local_datetime_input(&user.timezone);
+    Ok((y, m, dt_str))
+}
+
+#[server]
+pub async fn list_accounts(ledger_id: i64) -> Result<Vec<AccountDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_accounts(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_account(input: CreateAccountInput) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::create_account(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn update_account(input: UpdateAccountInput) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::update_account(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn set_account_archived(
+    ledger_id: i64,
+    account_id: i64,
+    archived: bool,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::set_account_archived(pool, &user, ledger_id, account_id, archived)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_account(ledger_id: i64, account_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::delete_account(pool, &user, ledger_id, account_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_categories(ledger_id: i64) -> Result<Vec<CategoryDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_categories(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_category(input: CreateCategoryInput) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::create_category(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_category(ledger_id: i64, category_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::delete_category(pool, &user, ledger_id, category_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_tags(ledger_id: i64) -> Result<Vec<TagDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_tags(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_tag(ledger_id: i64, name: String) -> Result<TagDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::create_tag(pool, &user, ledger_id, name)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_tag(ledger_id: i64, tag_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::delete_tag(pool, &user, ledger_id, tag_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn adjust_account_balance(
+    ledger_id: i64,
+    account_id: i64,
+    target_balance_cents: i64,
+    include_in_stats: bool,
+    note: String,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::adjust_account_balance(
+        pool,
+        &user,
+        ledger_id,
+        account_id,
+        target_balance_cents,
+        include_in_stats,
+        note,
+    )
+    .await
+    .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_transactions(
+    ledger_id: i64,
+    year: Option<i32>,
+    month: Option<u32>,
+    status_filter: Option<String>,
+) -> Result<Vec<TransactionDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_transactions(pool, &user, ledger_id, year, month, status_filter)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_monthly_summary(
+    ledger_id: i64,
+    year: i32,
+    month: u32,
+) -> Result<MonthlySummaryDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::get_monthly_summary(pool, &user, ledger_id, year, month)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_stats_overview(
+    ledger_id: i64,
+    year: i32,
+    month: u32,
+    dimension: String,
+) -> Result<StatsOverviewDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::get_stats_overview(pool, &user, ledger_id, year, month, &dimension)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_account_detail(
+    ledger_id: i64,
+    account_id: i64,
+) -> Result<AccountDetailDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::get_account_detail(pool, &user, ledger_id, account_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn save_transaction(input: SaveTransactionInput) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::save_transaction(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn confirm_transaction(ledger_id: i64, tx_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::confirm_transaction(pool, &user, ledger_id, tx_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_transaction(ledger_id: i64, tx_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::delete_transaction(pool, &user, ledger_id, tx_id)
+        .await
+        .map_err(ServerFnError::new)
+}

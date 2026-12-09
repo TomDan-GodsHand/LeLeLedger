@@ -1,0 +1,22 @@
+[Unit]
+Description=LeLeLedger Self-Hosted Accounting Web App
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=leleledger
+Group=leleledger
+WorkingDirectory=/opt/leleledger
+EnvironmentFile=-/opt/leleledger/.env
+Environment=IP=127.0.0.1
+Environment=PORT=8080
+Environment=LELELEDGER_REVERSE_PROXY=true
+ExecStart=/opt/leleledger/leleledger
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
