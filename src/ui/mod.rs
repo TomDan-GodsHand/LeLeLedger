@@ -18,7 +18,9 @@ use crate::ui::accounts::{
     QuickRepaymentSheet,
 };
 use crate::ui::auto_ledger::AutoLedgerView;
-use crate::ui::drawer_pages::{AdminUsersView, CategoriesAndTagsView, SettingsPageView};
+use crate::ui::drawer_pages::{
+    AdminUsersView, CategoriesAndTagsView, LedgersAndMembersView, SettingsPageView,
+};
 use crate::ui::editor::{RefundSheet, TransactionEditorView};
 use crate::ui::home::{format_money_or_mask, TransactionListView};
 use crate::ui::icons::Icon;
@@ -40,6 +42,7 @@ enum DrawerView {
     None,
     Pending,
     Categories,
+    Ledgers,
     Settings,
     AdminUsers,
 }
@@ -112,7 +115,16 @@ pub fn App() -> Element {
 
     rsx! {
         document::Link { rel: "icon", href: FAVICON }
+        document::Link { rel: "apple-touch-icon", href: "/pwa-icon.png" }
+        document::Link { rel: "manifest", href: "/manifest.webmanifest" }
+        document::Meta { name: "theme-color", content: "#2563EB" }
+        document::Meta { name: "apple-mobile-web-app-capable", content: "yes" }
+        document::Meta { name: "apple-mobile-web-app-status-bar-style", content: "default" }
+        document::Meta { name: "apple-mobile-web-app-title", content: "乐乐记账" }
         document::Stylesheet { href: MAIN_CSS }
+        document::Script {
+            "if ('serviceWorker' in navigator) {{ window.addEventListener('load', function() {{ navigator.serviceWorker.register('/sw.js').catch(function() {{}}); }}); }}"
+        }
         div {
             "data-theme": theme().as_attr(),
             class: "app-shell",
@@ -134,6 +146,13 @@ pub fn App() -> Element {
                     user,
                     theme: theme(),
                     on_toggle_theme: move |_| theme.set(theme().next()),
+                    on_refresh_user: move |_| {
+                        spawn(async move {
+                            if let Ok(Some(fresh)) = api::get_current_user().await {
+                                current_user.set(Some(fresh));
+                            }
+                        });
+                    },
                     on_logout: move |_| {
                         spawn(async move {
                             let _ = api::logout_user().await;
@@ -278,10 +297,22 @@ fn MainWorkspace(
     user: UserInfo,
     theme: ThemeMode,
     on_toggle_theme: EventHandler<()>,
+    on_refresh_user: EventHandler<()>,
     on_logout: EventHandler<()>,
 ) -> Element {
     let default_ledger_id = user.ledgers.first().map(|l| l.id).unwrap_or(1);
     let mut active_ledger_id = use_signal(move || default_ledger_id);
+    // Keep active_ledger_id valid if the user's ledger list changes (e.g., deleted/left a ledger)
+    if !user.ledgers.is_empty() && !user.ledgers.iter().any(|l| l.id == active_ledger_id()) {
+        active_ledger_id.set(user.ledgers[0].id);
+    }
+    let current_ledger_role = user
+        .ledgers
+        .iter()
+        .find(|l| l.id == active_ledger_id())
+        .map(|l| l.role.clone())
+        .unwrap_or_else(|| "owner".to_string());
+    let is_read_only_ledger = current_ledger_role == "viewer";
     let mut active_tab = use_signal(|| MainTab::Home);
     let mut drawer_open = use_signal(|| false);
     let mut drawer_view = use_signal(|| DrawerView::None);
@@ -383,6 +414,7 @@ fn MainWorkspace(
         match drawer_view() {
             DrawerView::Pending => "自动记账 · 待核对".to_string(),
             DrawerView::Categories => "分类与标签管理".to_string(),
+            DrawerView::Ledgers => "账本与成员".to_string(),
             DrawerView::Settings => "系统设置".to_string(),
             DrawerView::AdminUsers => "管理员 · 账号管理".to_string(),
             DrawerView::None => match active_tab() {
@@ -417,18 +449,27 @@ fn MainWorkspace(
                             title: "菜单",
                             onclick: move |_| drawer_open.set(true),
                             Icon { name: "menu", size: 20 }
-                            if summary().pending_count > 0 {
+                            if is_read_only_ledger {
+                            div {
+                                class: "card",
+                                style: "padding:10px 14px;font-size:12px;color:var(--text-muted);background:var(--surface-muted);",
+                                "当前账本为只读模式（viewer），可浏览明细与统计，无法新增或修改账单。"
+                            }
+                        }
+
+                        if summary().pending_count > 0 {
                                 span { class: "menu-dot" }
                             }
                         }
                     }
-                    if !in_account_detail && drawer_view() == DrawerView::None && active_tab() == MainTab::Home && user.ledgers.len() > 1 {
+                    if !in_account_detail && drawer_view() == DrawerView::None && user.ledgers.len() > 1 {
                         select {
                             class: "icon-btn",
                             style: "font-weight:700;font-size:15px;",
                             value: "{active_ledger_id}",
                             onchange: move |e| {
                                 if let Ok(id) = e.value().parse::<i64>() {
+                                    selected_account_id.set(None);
                                     active_ledger_id.set(id);
                                 }
                             },
@@ -502,9 +543,27 @@ fn MainWorkspace(
                         on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
                     }
                 },
+                DrawerView::Ledgers => rsx! {
+                    LedgersAndMembersView {
+                        current_user_id: user.id,
+                        active_ledger_id: active_ledger_id(),
+                        on_switch_ledger: move |lid: i64| {
+                            selected_account_id.set(None);
+                            active_ledger_id.set(lid);
+                            drawer_view.set(DrawerView::None);
+                        },
+                        on_ledgers_changed: move |_| {
+                            on_refresh_user.call(());
+                            refresh_nonce.set(refresh_nonce() + 1);
+                        },
+                    }
+                },
                 DrawerView::Settings => rsx! {
                     SettingsPageView {
                         user: user.clone(),
+                        active_ledger_id: active_ledger_id(),
+                        cur_year: cur_year(),
+                        cur_month: cur_month(),
                         theme,
                         on_toggle_theme: move |_| on_toggle_theme.call(()),
                         on_logout: move |_| on_logout.call(()),
@@ -544,6 +603,14 @@ fn MainWorkspace(
                                     "本月支出"
                                     strong { "{format_money_or_mask(summary().net_expense_cents, hide_amounts())}" }
                                 }
+                            }
+                        }
+
+                        if is_read_only_ledger {
+                            div {
+                                class: "card",
+                                style: "padding:10px 14px;font-size:12px;color:var(--text-muted);background:var(--surface-muted);",
+                                "当前账本为只读模式（viewer），可浏览明细与统计，无法新增或修改账单。"
                             }
                         }
 
@@ -623,7 +690,7 @@ fn MainWorkspace(
             }
         }
 
-        if drawer_view() == DrawerView::None && (active_tab() == MainTab::Home || in_account_detail) {
+        if !is_read_only_ledger && drawer_view() == DrawerView::None && (active_tab() == MainTab::Home || in_account_detail) {
             button {
                 class: "fab-corner",
                 title: "记一笔",
@@ -681,6 +748,14 @@ fn MainWorkspace(
                             Icon { name: "bot", size: 17 }
                             "自动记账 · 待核对"
                         }
+                        if is_read_only_ledger {
+                            div {
+                                class: "card",
+                                style: "padding:10px 14px;font-size:12px;color:var(--text-muted);background:var(--surface-muted);",
+                                "当前账本为只读模式（viewer），可浏览明细与统计，无法新增或修改账单。"
+                            }
+                        }
+
                         if summary().pending_count > 0 {
                             span { class: "badge badge-pending", "{summary().pending_count}" }
                         }
@@ -694,6 +769,20 @@ fn MainWorkspace(
                         span { style: "display:inline-flex;align-items:center;gap:10px;",
                             Icon { name: "tag", size: 17 }
                             "分类与标签管理"
+                        }
+                    }
+                    button {
+                        class: "drawer-item",
+                        onclick: move |_| {
+                            drawer_open.set(false);
+                            drawer_view.set(DrawerView::Ledgers);
+                        },
+                        span { style: "display:inline-flex;align-items:center;gap:10px;",
+                            Icon { name: "book", size: 17 }
+                            "账本与成员"
+                        }
+                        if user.ledgers.len() > 1 {
+                            span { class: "badge", style: "background:var(--primary-soft);color:var(--primary);", "{user.ledgers.len()}" }
                         }
                     }
 

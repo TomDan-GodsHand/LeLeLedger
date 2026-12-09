@@ -35,6 +35,24 @@ pub struct LedgerInfo {
     pub role: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerMemberDto {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub joined_at_local: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerDetailDto {
+    pub id: i64,
+    pub name: String,
+    pub currency: String,
+    pub my_role: String,
+    pub members: Vec<LedgerMemberDto>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CreditCardStatusDto {
     /// Next statement date in MM-DD (e.g. "12-16")

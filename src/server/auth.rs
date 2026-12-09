@@ -75,10 +75,8 @@ pub fn utc_rfc3339_to_local_parts(utc_str: &str, tz_str: &str) -> (String, Strin
     (utc_str.to_string(), utc_str.chars().take(10).collect())
 }
 
-pub fn extract_session_token_from_ctx() -> Option<String> {
-    let ctx = FullstackContext::current()?;
-    let parts = ctx.parts_mut();
-    let cookie_header = parts.headers.get(COOKIE)?.to_str().ok()?;
+pub fn extract_session_token_from_headers(headers: &http::HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(COOKIE)?.to_str().ok()?;
     for item in cookie_header.split(';') {
         let item = item.trim();
         if let Some((k, v)) = item.split_once('=')
@@ -88,6 +86,36 @@ pub fn extract_session_token_from_ctx() -> Option<String> {
         }
     }
     None
+}
+
+pub fn extract_session_token_from_ctx() -> Option<String> {
+    let ctx = FullstackContext::current()?;
+    let parts = ctx.parts_mut();
+    extract_session_token_from_headers(&parts.headers)
+}
+
+pub async fn authenticate_session_token(
+    pool: &SqlitePool,
+    raw_token: &str,
+) -> Result<Option<UserInfo>, String> {
+    let token_hash = sha256_hex(raw_token);
+    let now = Utc::now().to_rfc3339();
+
+    let row = sqlx::query(
+        "SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
+    )
+    .bind(token_hash)
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("校验会话失败: {}", e))?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let user_id: i64 = row.get("user_id");
+    Ok(Some(load_user_info(pool, user_id).await?))
 }
 
 pub fn set_session_cookie_in_ctx(raw_token: &str) {
@@ -192,24 +220,7 @@ pub async fn get_authenticated_user(pool: &SqlitePool) -> Result<Option<UserInfo
     let Some(raw_token) = extract_session_token_from_ctx() else {
         return Ok(None);
     };
-    let token_hash = sha256_hex(&raw_token);
-    let now = Utc::now().to_rfc3339();
-
-    let row = sqlx::query(
-        "SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
-    )
-    .bind(token_hash)
-    .bind(now)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("校验会话失败: {}", e))?;
-
-    let Some(row) = row else {
-        return Ok(None);
-    };
-
-    let user_id: i64 = row.get("user_id");
-    Ok(Some(load_user_info(pool, user_id).await?))
+    authenticate_session_token(pool, &raw_token).await
 }
 
 pub async fn require_user(pool: &SqlitePool) -> Result<UserInfo, String> {
@@ -227,17 +238,34 @@ pub async fn require_admin(pool: &SqlitePool) -> Result<UserInfo, String> {
 }
 
 pub async fn seed_default_ledger_for_user(pool: &SqlitePool, user_id: i64) -> Result<i64, String> {
+    create_ledger_with_defaults(pool, user_id, "默认账本", "CNY").await
+}
+
+pub async fn create_ledger_with_defaults(
+    pool: &SqlitePool,
+    user_id: i64,
+    name: &str,
+    currency: &str,
+) -> Result<i64, String> {
+    let ledger_name = name.trim();
+    if ledger_name.is_empty() {
+        return Err("账本名称不能为空".to_string());
+    }
+    let cur = currency.trim().to_uppercase();
+    let cur = if cur.is_empty() { "CNY".to_string() } else { cur };
+
     let now = Utc::now().to_rfc3339();
     let res = sqlx::query(
-        "INSERT INTO ledgers (name, currency, created_by_user_id, created_at, updated_at) VALUES (?, 'CNY', ?, ?, ?)",
+        "INSERT INTO ledgers (name, currency, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     )
-    .bind("默认账本")
+    .bind(ledger_name)
+    .bind(&cur)
     .bind(user_id)
     .bind(&now)
     .bind(&now)
     .execute(pool)
     .await
-    .map_err(|e| format!("创建默认账本失败: {}", e))?;
+    .map_err(|e| format!("创建账本失败: {}", e))?;
     let ledger_id = res.last_insert_rowid();
 
     sqlx::query(
@@ -261,7 +289,7 @@ pub async fn seed_default_ledger_for_user(pool: &SqlitePool, user_id: i64) -> Re
         sqlx::query(
             r#"
             INSERT INTO accounts (ledger_id, owner_user_id, name, account_type, last4, currency, initial_balance_cents, sort_order, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'CNY', 0, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
             "#,
         )
         .bind(ledger_id)
@@ -269,6 +297,7 @@ pub async fn seed_default_ledger_for_user(pool: &SqlitePool, user_id: i64) -> Re
         .bind(name)
         .bind(acc_type)
         .bind(last4)
+        .bind(&cur)
         .bind(sort_order)
         .bind(&now)
         .bind(&now)

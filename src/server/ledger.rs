@@ -6,11 +6,14 @@ use sqlx::{Row, SqlitePool};
 use crate::models::{
     extract_last4_from_card_number, is_card_account_type, mask_card_number, normalize_card_number,
     AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto, CreateAccountInput,
-    CreateCategoryInput, CreditCardStatusDto, MonthlySummaryDto, MonthlyTrendPointDto,
-    SaveTransactionInput, StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto,
-    UpdateAccountInput, UpdateCategoryInput, UserInfo,
+    CreateCategoryInput, CreditCardStatusDto, LedgerDetailDto, LedgerInfo, LedgerMemberDto,
+    MonthlySummaryDto, MonthlyTrendPointDto, SaveTransactionInput, StatsOverviewDto,
+    StatsSliceDto, TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo,
 };
-use crate::server::auth::{local_str_to_utc_rfc3339, parse_user_tz, utc_rfc3339_to_local_parts};
+use crate::server::auth::{
+    create_ledger_with_defaults, local_str_to_utc_rfc3339, parse_user_tz,
+    utc_rfc3339_to_local_parts,
+};
 use crate::server::crypto::{decrypt_string, encrypt_string};
 
 pub async fn ensure_ledger_access(
@@ -1928,6 +1931,324 @@ pub async fn get_account_detail(
         total_outflow_cents,
         entries,
     })
+}
+
+pub async fn ensure_ledger_owner(
+    pool: &SqlitePool,
+    user_id: i64,
+    ledger_id: i64,
+) -> Result<(), String> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM ledger_members WHERE ledger_id = ? AND user_id = ?",
+    )
+    .bind(ledger_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("检查账本权限失败: {}", e))?;
+
+    match role.as_deref() {
+        Some("owner") => Ok(()),
+        Some(_) => Err("仅账本管理员（owner）可执行此操作".to_string()),
+        None => Err("无权访问该账本".to_string()),
+    }
+}
+
+pub async fn list_user_ledgers_with_members(
+    pool: &SqlitePool,
+    user: &UserInfo,
+) -> Result<Vec<LedgerDetailDto>, String> {
+    let ledger_rows = sqlx::query(
+        r#"
+        SELECT l.id, l.name, l.currency, lm.role AS my_role
+        FROM ledgers l
+        JOIN ledger_members lm ON lm.ledger_id = l.id
+        WHERE lm.user_id = ?
+        ORDER BY l.id ASC
+        "#,
+    )
+    .bind(user.id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("查询账本列表失败: {}", e))?;
+
+    let mut result = Vec::with_capacity(ledger_rows.len());
+    for lr in ledger_rows {
+        let lid: i64 = lr.get("id");
+        let member_rows = sqlx::query(
+            r#"
+            SELECT lm.user_id, u.username, u.display_name, lm.role, lm.joined_at
+            FROM ledger_members lm
+            JOIN users u ON u.id = lm.user_id
+            WHERE lm.ledger_id = ?
+            ORDER BY CASE lm.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, lm.joined_at ASC
+            "#,
+        )
+        .bind(lid)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("查询账本成员失败: {}", e))?;
+
+        let members = member_rows
+            .into_iter()
+            .map(|mr| {
+                let joined_utc: String = mr.get("joined_at");
+                let (joined_local, _) = utc_rfc3339_to_local_parts(&joined_utc, &user.timezone);
+                LedgerMemberDto {
+                    user_id: mr.get("user_id"),
+                    username: mr.get("username"),
+                    display_name: mr.get("display_name"),
+                    role: mr.get("role"),
+                    joined_at_local: joined_local,
+                }
+            })
+            .collect();
+
+        result.push(LedgerDetailDto {
+            id: lid,
+            name: lr.get("name"),
+            currency: lr.get("currency"),
+            my_role: lr.get("my_role"),
+            members,
+        });
+    }
+    Ok(result)
+}
+
+pub async fn create_ledger_for_user(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    name: String,
+    currency: String,
+) -> Result<LedgerInfo, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("账本名称不能为空".to_string());
+    }
+    let cur = currency.trim().to_uppercase();
+    let cur = if cur.is_empty() { "CNY".to_string() } else { cur };
+
+    let lid = create_ledger_with_defaults(pool, user.id, trimmed, &cur).await?;
+    Ok(LedgerInfo {
+        id: lid,
+        name: trimmed.to_string(),
+        currency: cur,
+        role: "owner".to_string(),
+    })
+}
+
+pub async fn rename_ledger_for_user(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    new_name: String,
+) -> Result<(), String> {
+    ensure_ledger_owner(pool, user.id, ledger_id).await?;
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("账本名称不能为空".to_string());
+    }
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE ledgers SET name = ?, updated_at = ? WHERE id = ?")
+        .bind(trimmed)
+        .bind(&now)
+        .bind(ledger_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("重命名账本失败: {}", e))?;
+    Ok(())
+}
+
+pub async fn delete_ledger_for_user(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+) -> Result<(), String> {
+    ensure_ledger_owner(pool, user.id, ledger_id).await?;
+    let my_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(1) FROM ledger_members WHERE user_id = ?")
+            .bind(user.id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| format!("检查账本数量失败: {}", e))?;
+    if my_count <= 1 {
+        return Err("至少需要保留 1 个账本，无法删除最后一个账本".to_string());
+    }
+
+    sqlx::query("DELETE FROM ledgers WHERE id = ?")
+        .bind(ledger_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("删除账本失败: {}", e))?;
+    Ok(())
+}
+
+pub async fn add_member_to_ledger(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    username: String,
+    role: String,
+) -> Result<LedgerMemberDto, String> {
+    ensure_ledger_owner(pool, user.id, ledger_id).await?;
+    let role = role.trim().to_lowercase();
+    if !matches!(role.as_str(), "owner" | "editor" | "viewer") {
+        return Err("成员角色无效，仅支持 owner / editor / viewer".to_string());
+    }
+    let uname = username.trim().to_lowercase();
+    if uname.is_empty() {
+        return Err("请输入要邀请的成员用户名".to_string());
+    }
+
+    let target = sqlx::query("SELECT id, username, display_name FROM users WHERE username = ?")
+        .bind(&uname)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("查询目标用户失败: {}", e))?
+        .ok_or_else(|| format!("未找到用户 @{}，请先在账号管理中创建该用户", uname))?;
+
+    let target_id: i64 = target.get("id");
+    let target_username: String = target.get("username");
+    let target_display: String = target.get("display_name");
+
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM ledger_members WHERE ledger_id = ? AND user_id = ?",
+    )
+    .bind(ledger_id)
+    .bind(target_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("检查成员状态失败: {}", e))?;
+    if exists.is_some() {
+        return Err(format!("用户 @{} 已是该账本成员", target_username));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO ledger_members (ledger_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(ledger_id)
+    .bind(target_id)
+    .bind(&role)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("添加成员失败: {}", e))?;
+
+    let (joined_local, _) = utc_rfc3339_to_local_parts(&now, &user.timezone);
+    Ok(LedgerMemberDto {
+        user_id: target_id,
+        username: target_username,
+        display_name: target_display,
+        role,
+        joined_at_local: joined_local,
+    })
+}
+
+pub async fn update_ledger_member_role(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    target_user_id: i64,
+    role: String,
+) -> Result<(), String> {
+    ensure_ledger_owner(pool, user.id, ledger_id).await?;
+    let role = role.trim().to_lowercase();
+    if !matches!(role.as_str(), "owner" | "editor" | "viewer") {
+        return Err("成员角色无效".to_string());
+    }
+
+    let current_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM ledger_members WHERE ledger_id = ? AND user_id = ?",
+    )
+    .bind(ledger_id)
+    .bind(target_user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("查询成员角色失败: {}", e))?;
+
+    let Some(current_role) = current_role else {
+        return Err("目标成员不存在".to_string());
+    };
+
+    if current_role == "owner" && role != "owner" {
+        let owner_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1) FROM ledger_members WHERE ledger_id = ? AND role = 'owner'",
+        )
+        .bind(ledger_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("检查管理员数量失败: {}", e))?;
+        if owner_cnt <= 1 {
+            return Err("账本至少需要保留 1 位管理员（owner）".to_string());
+        }
+    }
+
+    sqlx::query("UPDATE ledger_members SET role = ? WHERE ledger_id = ? AND user_id = ?")
+        .bind(&role)
+        .bind(ledger_id)
+        .bind(target_user_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("更新成员角色失败: {}", e))?;
+    Ok(())
+}
+
+pub async fn remove_member_from_ledger(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    target_user_id: i64,
+) -> Result<(), String> {
+    let is_self = user.id == target_user_id;
+    if !is_self {
+        ensure_ledger_owner(pool, user.id, ledger_id).await?;
+    } else {
+        ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+        let my_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(1) FROM ledger_members WHERE user_id = ?")
+                .bind(user.id)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| format!("检查账本数量失败: {}", e))?;
+        if my_count <= 1 {
+            return Err("这是你唯一的账本，无法退出".to_string());
+        }
+    }
+
+    let target_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM ledger_members WHERE ledger_id = ? AND user_id = ?",
+    )
+    .bind(ledger_id)
+    .bind(target_user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("查询成员失败: {}", e))?;
+
+    let Some(target_role) = target_role else {
+        return Err("目标成员不在该账本中".to_string());
+    };
+
+    if target_role == "owner" {
+        let owner_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1) FROM ledger_members WHERE ledger_id = ? AND role = 'owner'",
+        )
+        .bind(ledger_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("检查管理员数量失败: {}", e))?;
+        if owner_cnt <= 1 {
+            return Err("不能移除账本的最后一位管理员（owner）".to_string());
+        }
+    }
+
+    sqlx::query("DELETE FROM ledger_members WHERE ledger_id = ? AND user_id = ?")
+        .bind(ledger_id)
+        .bind(target_user_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("移除成员失败: {}", e))?;
+    Ok(())
 }
 
 #[cfg(test)]

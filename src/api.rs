@@ -3,10 +3,10 @@ use dioxus::prelude::*;
 use crate::models::{
     AccountDetailDto, AccountDto, AdminUserDto, ApiTokenDto, CategoryDto,
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
-    CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LlmConfigDto, MonthlySummaryDto,
-    OutlookDeviceAuthDto, ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput,
-    StatsOverviewDto, SyncReportDto, TagDto, TransactionDto, UpdateAccountInput,
-    UpdateCategoryInput, UserInfo,
+    CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
+    LedgerMemberDto, LlmConfigDto, MonthlySummaryDto, OutlookDeviceAuthDto, ParseRuleDto,
+    ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto,
+    TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo,
 };
 
 #[server]
@@ -944,4 +944,96 @@ pub async fn admin_delete_user(user_id: i64) -> Result<(), ServerFnError> {
         .map_err(|e| ServerFnError::new(format!("提交删除事务失败: {}", e)))?;
 
     Ok(())
+}
+
+// ============================================================================
+// Multi-Ledger & Family Member Collaboration
+// ============================================================================
+
+#[server]
+pub async fn list_my_ledgers() -> Result<Vec<LedgerDetailDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_user_ledgers_with_members(pool, &user)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_ledger(name: String, currency: String) -> Result<LedgerInfo, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::create_ledger_for_user(pool, &user, name, currency)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn rename_ledger(ledger_id: i64, name: String) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::rename_ledger_for_user(pool, &user, ledger_id, name)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_ledger(ledger_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::delete_ledger_for_user(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn add_ledger_member(
+    ledger_id: i64,
+    username: String,
+    role: String,
+) -> Result<LedgerMemberDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::add_member_to_ledger(pool, &user, ledger_id, username, role)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn update_ledger_member_role(
+    ledger_id: i64,
+    target_user_id: i64,
+    role: String,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::update_ledger_member_role(pool, &user, ledger_id, target_user_id, role)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn remove_ledger_member(
+    ledger_id: i64,
+    target_user_id: i64,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::remove_member_from_ledger(pool, &user, ledger_id, target_user_id)
+        .await
+        .map_err(ServerFnError::new)
 }

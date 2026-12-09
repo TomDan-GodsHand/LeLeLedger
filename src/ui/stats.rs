@@ -215,6 +215,73 @@ pub fn StatsPageView(
                 }
             }
         }
+
+        // 4. Member Expense/Income Comparison Card (shown when viewing "member" dimension)
+        if dimension == "member" {
+            {
+                let mut map: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
+                for s in &stats.expense_slices {
+                    map.entry(s.label.clone()).or_insert((0, 0)).0 += s.amount_cents;
+                }
+                for s in &stats.income_slices {
+                    map.entry(s.label.clone()).or_insert((0, 0)).1 += s.amount_cents;
+                }
+                let mut rows: Vec<(String, i64, i64)> = map
+                    .into_iter()
+                    .map(|(name, (exp, inc))| (name, exp, inc))
+                    .collect();
+                rows.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
+                let max_val = rows
+                    .iter()
+                    .flat_map(|(_, e, i)| [*e, *i])
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+
+                rsx! {
+                    div { class: "card",
+                        h3 { style: "margin:0 0 12px;font-size:14px;font-weight:600;", "家庭成员消费对比" }
+                        if rows.is_empty() {
+                            div { style: "font-size:13px;color:var(--text-muted);", "本月暂无成员记账记录" }
+                        } else {
+                            div { style: "display:flex;flex-direction:column;gap:12px;",
+                                for (member_name, exp_c, inc_c) in rows {
+                                    {
+                                        let e_pct = ((exp_c as f64 / max_val as f64) * 100.0).min(100.0);
+                                        let i_pct = ((inc_c as f64 / max_val as f64) * 100.0).min(100.0);
+                                        let net_c = inc_c - exp_c;
+                                        rsx! {
+                                            div { key: "mcomp-{member_name}", style: "padding:10px;border-radius:10px;background:var(--surface-muted);",
+                                                div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:13px;",
+                                                    strong { "{member_name}" }
+                                                    span { style: "font-size:12px;color:var(--text-muted);font-variant-numeric:tabular-nums;",
+                                                        "净结余 {format_cents(net_c)}"
+                                                    }
+                                                }
+                                                div { class: "compare-bar-row", style: "margin-bottom:4px;",
+                                                    span { style: "width:34px;font-size:12px;color:var(--text-muted);", "支出" }
+                                                    div { class: "compare-bar-track",
+                                                        div { class: "compare-bar-fill", style: "width:{e_pct:.1}%;background:var(--expense);" }
+                                                    }
+                                                    strong { style: "min-width:74px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;", "{format_cents(exp_c)}" }
+                                                }
+                                                div { class: "compare-bar-row", style: "margin-bottom:0;",
+                                                    span { style: "width:34px;font-size:12px;color:var(--text-muted);", "收入" }
+                                                    div { class: "compare-bar-track",
+                                                        div { class: "compare-bar-fill", style: "width:{i_pct:.1}%;background:var(--income);" }
+                                                    }
+                                                    strong { style: "min-width:74px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;", "{format_cents(inc_c)}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -2,8 +2,8 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    AdminUserDto, ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto, TagDto,
-    UpdateCategoryInput, UserInfo, APP_VERSION,
+    AdminUserDto, ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto,
+    LedgerDetailDto, TagDto, UpdateCategoryInput, UserInfo, APP_VERSION,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 use crate::ui::ThemeMode;
@@ -547,6 +547,9 @@ pub fn CategoriesAndTagsView(
 #[component]
 pub fn SettingsPageView(
     user: UserInfo,
+    active_ledger_id: i64,
+    cur_year: i32,
+    cur_month: u32,
     theme: ThemeMode,
     on_toggle_theme: EventHandler<()>,
     on_logout: EventHandler<()>,
@@ -558,6 +561,7 @@ pub fn SettingsPageView(
     let mut newly_created = use_signal(|| Option::<CreatedApiTokenDto>::None);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut nonce = use_signal(|| 0u64);
+    let mut export_include_pending = use_signal(|| false);
 
     use_effect(move || {
         let _n = nonce();
@@ -586,6 +590,14 @@ pub fn SettingsPageView(
         });
     };
 
+    let export_status_q = if export_include_pending() { "all" } else { "confirmed" };
+    let export_month_url = format!(
+        "/api/export/transactions.csv?ledger_id={active_ledger_id}&year={cur_year}&month={cur_month}&status={export_status_q}"
+    );
+    let export_all_url = format!(
+        "/api/export/transactions.csv?ledger_id={active_ledger_id}&status={export_status_q}"
+    );
+
     rsx! {
         div { class: "card",
             h3 { style: "margin:0 0 8px;font-size:16px;", "账号信息" }
@@ -612,6 +624,40 @@ pub fn SettingsPageView(
                     onclick: move |_| on_logout.call(()),
                     Icon { name: "log-out", size: 16 }
                     "退出登录"
+                }
+            }
+        }
+
+        // CSV Data Export Card
+        div { class: "card",
+            h3 { style: "margin:0 0 6px;font-size:16px;", "数据导出（CSV）" }
+            div { style: "font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:12px;",
+                "导出为带 UTF-8 BOM 的标准 CSV 文件，可直接使用 Excel / Numbers 打开，含净支出、退款、分类、标签与记账人明细。"
+            }
+            label { style: "display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:12px;cursor:pointer;",
+                input {
+                    r#type: "checkbox",
+                    checked: export_include_pending(),
+                    onchange: move |e| export_include_pending.set(e.checked()),
+                }
+                "包含待核对流水"
+            }
+            div { class: "btn-row",
+                a {
+                    class: "btn btn-secondary",
+                    style: "flex:1;text-decoration:none;",
+                    href: "{export_month_url}",
+                    download: "leleledger-{cur_year}-{cur_month:02}.csv",
+                    Icon { name: "download", size: 15 }
+                    "导出 {cur_year}-{cur_month:02}"
+                }
+                a {
+                    class: "btn btn-primary",
+                    style: "flex:1;text-decoration:none;",
+                    href: "{export_all_url}",
+                    download: "leleledger-all.csv",
+                    Icon { name: "download", size: 15 }
+                    "导出全部流水"
                 }
             }
         }
@@ -783,6 +829,7 @@ pub fn AdminUsersView(current_user_id: i64) -> Element {
     let list = users();
     let total_count = list.len();
     let admin_count = list.iter().filter(|u| u.is_admin).count();
+    let toggle_icon = if show_create() { "x" } else { "plus" };
 
     rsx! {
         // Overview + Create Account card
@@ -802,7 +849,7 @@ pub fn AdminUsersView(current_user_id: i64) -> Element {
                         ok_msg.set(None);
                         show_create.set(!show_create());
                     },
-                    Icon { name: if show_create() { "x" } else { "plus" }, size: 15 }
+                    Icon { name: toggle_icon, size: 15 }
                     if show_create() { "收起" } else { "新建账号" }
                 }
             }
@@ -1029,6 +1076,444 @@ pub fn AdminUsersView(current_user_id: i64) -> Element {
                                                     });
                                                 },
                                                 "保存密码"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn role_label(role: &str) -> &'static str {
+    match role {
+        "owner" => "管理员",
+        "editor" => "共同记账",
+        "viewer" => "只读查看",
+        _ => "成员",
+    }
+}
+
+#[component]
+pub fn LedgersAndMembersView(
+    current_user_id: i64,
+    active_ledger_id: i64,
+    on_switch_ledger: EventHandler<i64>,
+    on_ledgers_changed: EventHandler<()>,
+) -> Element {
+    let mut ledgers = use_signal(Vec::<LedgerDetailDto>::new);
+    let mut loading = use_signal(|| true);
+    let mut nonce = use_signal(|| 0u64);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut ok_msg = use_signal(|| Option::<String>::None);
+
+    // Create ledger state
+    let mut show_create = use_signal(|| false);
+    let mut new_name = use_signal(String::new);
+    let mut new_currency = use_signal(|| "CNY".to_string());
+    let mut creating = use_signal(|| false);
+
+    // Per-ledger inline actions
+    let mut rename_target = use_signal(|| Option::<i64>::None);
+    let mut rename_input = use_signal(String::new);
+    let mut invite_target = use_signal(|| Option::<i64>::None);
+    let mut invite_username = use_signal(String::new);
+    let mut invite_role = use_signal(|| "editor".to_string());
+    let mut confirm_delete_id = use_signal(|| Option::<i64>::None);
+
+    use_effect(move || {
+        let _n = nonce();
+        loading.set(true);
+        spawn(async move {
+            match api::list_my_ledgers().await {
+                Ok(list) => ledgers.set(list),
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+            loading.set(false);
+        });
+    });
+
+    let on_create_ledger = move |ev: FormEvent| {
+        ev.prevent_default();
+        err_msg.set(None);
+        ok_msg.set(None);
+        creating.set(true);
+        let name = new_name();
+        let cur = new_currency();
+        spawn(async move {
+            match api::create_ledger(name, cur).await {
+                Ok(created) => {
+                    new_name.set(String::new());
+                    new_currency.set("CNY".to_string());
+                    show_create.set(false);
+                    ok_msg.set(Some(format!("已创建账本「{}」", created.name)));
+                    nonce.set(nonce() + 1);
+                    on_ledgers_changed.call(());
+                }
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+            creating.set(false);
+        });
+    };
+
+    let list = ledgers();
+    let ledger_count = list.len();
+    let create_icon = if show_create() { "x" } else { "plus" };
+
+    rsx! {
+        div { class: "card",
+            div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;",
+                div {
+                    h3 { style: "margin:0;font-size:16px;", "家庭账本与协作" }
+                    div { style: "font-size:12px;color:var(--text-muted);margin-top:2px;",
+                        "共 {ledger_count} 个账本 · 多账本时顶部将自动显示切换器"
+                    }
+                }
+                button {
+                    class: if show_create() { "btn btn-secondary" } else { "btn btn-primary" },
+                    style: "padding:8px 12px;font-size:13px;",
+                    onclick: move |_| {
+                        err_msg.set(None);
+                        ok_msg.set(None);
+                        show_create.set(!show_create());
+                    },
+                    Icon { name: create_icon, size: 15 }
+                    if show_create() { "收起" } else { "新建账本" }
+                }
+            }
+
+            if let Some(err) = err_msg() {
+                div { class: "alert-error", style: "margin-top:10px;margin-bottom:0;", "{err}" }
+            }
+            if let Some(msg) = ok_msg() {
+                div { style: "margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:var(--income);font-size:13px;",
+                    "{msg}"
+                }
+            }
+
+            if show_create() {
+                form { onsubmit: on_create_ledger, style: "margin-top:14px;padding-top:14px;border-top:1px solid var(--border);",
+                    div { style: "display:grid;grid-template-columns:1fr 96px;gap:8px;margin-bottom:10px;",
+                        input {
+                            class: "input",
+                            placeholder: "账本名称（如：家庭共同账本）",
+                            value: "{new_name}",
+                            oninput: move |e| new_name.set(e.value()),
+                            required: true,
+                        }
+                        select {
+                            class: "select",
+                            value: "{new_currency}",
+                            onchange: move |e| new_currency.set(e.value()),
+                            option { value: "CNY", "CNY ¥" }
+                            option { value: "USD", "USD $" }
+                            option { value: "HKD", "HKD" }
+                            option { value: "EUR", "EUR €" }
+                            option { value: "JPY", "JPY ¥" }
+                        }
+                    }
+                    button {
+                        class: "btn btn-primary btn-block",
+                        r#type: "submit",
+                        disabled: creating(),
+                        if creating() { "创建中..." } else { "确认创建账本" }
+                    }
+                }
+            }
+        }
+
+        if loading() && list.is_empty() {
+            div { class: "card empty-state", "正在加载账本列表..." }
+        } else {
+            for ld in list {
+                {
+                    let lid = ld.id;
+                    let is_active = lid == active_ledger_id;
+                    let is_owner = ld.my_role == "owner";
+                    let lname = ld.name.clone();
+                    let lname_for_rename = ld.name.clone();
+                    let lname_for_del = ld.name.clone();
+                    let my_role_text = role_label(&ld.my_role);
+                    let member_count = ld.members.len();
+                    let is_renaming = rename_target() == Some(lid);
+                    let is_inviting = invite_target() == Some(lid);
+                    let is_confirm_del = confirm_delete_id() == Some(lid);
+
+                    rsx! {
+                        div { class: "card", key: "ld-{lid}",
+                            div { style: "display:flex;align-items:flex-start;justify-content:space-between;gap:8px;",
+                                div { style: "min-width:0;flex:1;",
+                                    div { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:15px;font-weight:700;",
+                                        span { "{lname}" }
+                                        span { class: "badge", style: "background:var(--primary-soft);color:var(--primary);", "{ld.currency}" }
+                                        span { class: "badge", style: "background:var(--surface-muted);color:var(--text-muted);", "{my_role_text}" }
+                                        if is_active {
+                                            span { class: "badge", style: "background:rgba(16,185,129,0.12);color:var(--income);", "当前使用" }
+                                        }
+                                    }
+                                    div { class: "tx-sub", style: "margin-top:4px;",
+                                        "{member_count} 位成员"
+                                    }
+                                }
+                                if !is_active {
+                                    button {
+                                        class: "btn btn-secondary",
+                                        style: "padding:6px 12px;font-size:12px;",
+                                        onclick: move |_| on_switch_ledger.call(lid),
+                                        "切换"
+                                    }
+                                }
+                            }
+
+                            // Action bar
+                            div { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px;",
+                                if is_owner {
+                                    button {
+                                        class: "icon-btn",
+                                        style: "font-size:12px;padding:5px 10px;",
+                                        onclick: move |_| {
+                                            err_msg.set(None);
+                                            ok_msg.set(None);
+                                            confirm_delete_id.set(None);
+                                            if invite_target() == Some(lid) {
+                                                invite_target.set(None);
+                                            } else {
+                                                invite_target.set(Some(lid));
+                                                invite_username.set(String::new());
+                                                invite_role.set("editor".to_string());
+                                            }
+                                        },
+                                        if is_inviting { "收起邀请" } else { "添加成员" }
+                                    }
+                                    button {
+                                        class: "icon-btn",
+                                        style: "font-size:12px;padding:5px 10px;",
+                                        onclick: move |_| {
+                                            err_msg.set(None);
+                                            ok_msg.set(None);
+                                            confirm_delete_id.set(None);
+                                            if rename_target() == Some(lid) {
+                                                rename_target.set(None);
+                                            } else {
+                                                rename_target.set(Some(lid));
+                                                rename_input.set(lname_for_rename.clone());
+                                            }
+                                        },
+                                        if is_renaming { "取消重命名" } else { "重命名" }
+                                    }
+                                    if ledger_count > 1 {
+                                        if is_confirm_del {
+                                            button {
+                                                class: "btn btn-danger",
+                                                style: "font-size:12px;padding:5px 10px;",
+                                                onclick: move |_| {
+                                                    err_msg.set(None);
+                                                    ok_msg.set(None);
+                                                    let del_n = lname_for_del.clone();
+                                                    spawn(async move {
+                                                        match api::delete_ledger(lid).await {
+                                                            Ok(()) => {
+                                                                confirm_delete_id.set(None);
+                                                                ok_msg.set(Some(format!("已删除账本「{}」", del_n)));
+                                                                nonce.set(nonce() + 1);
+                                                                on_ledgers_changed.call(());
+                                                            }
+                                                            Err(e) => err_msg.set(Some(e.to_string())),
+                                                        }
+                                                    });
+                                                },
+                                                "确认删除"
+                                            }
+                                            button {
+                                                class: "icon-btn",
+                                                style: "font-size:12px;padding:5px 10px;",
+                                                onclick: move |_| confirm_delete_id.set(None),
+                                                "取消"
+                                            }
+                                        } else {
+                                            button {
+                                                class: "icon-btn",
+                                                style: "font-size:12px;padding:5px 10px;color:var(--expense);",
+                                                onclick: move |_| confirm_delete_id.set(Some(lid)),
+                                                "删除账本"
+                                            }
+                                        }
+                                    }
+                                } else if ledger_count > 1 {
+                                    button {
+                                        class: "icon-btn",
+                                        style: "font-size:12px;padding:5px 10px;color:var(--expense);",
+                                        onclick: move |_| {
+                                            err_msg.set(None);
+                                            ok_msg.set(None);
+                                            spawn(async move {
+                                                match api::remove_ledger_member(lid, current_user_id).await {
+                                                    Ok(()) => {
+                                                        ok_msg.set(Some("已退出该共享账本".to_string()));
+                                                        nonce.set(nonce() + 1);
+                                                        on_ledgers_changed.call(());
+                                                    }
+                                                    Err(e) => err_msg.set(Some(e.to_string())),
+                                                }
+                                            });
+                                        },
+                                        "退出账本"
+                                    }
+                                }
+                            }
+
+                            // Inline rename form
+                            if is_renaming {
+                                div { style: "display:flex;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);",
+                                    input {
+                                        class: "input",
+                                        style: "flex:1;",
+                                        placeholder: "输入新的账本名称",
+                                        value: "{rename_input}",
+                                        oninput: move |e| rename_input.set(e.value()),
+                                    }
+                                    button {
+                                        class: "btn btn-primary",
+                                        style: "padding:8px 14px;font-size:13px;white-space:nowrap;",
+                                        onclick: move |_| {
+                                            err_msg.set(None);
+                                            ok_msg.set(None);
+                                            let next_name = rename_input();
+                                            spawn(async move {
+                                                match api::rename_ledger(lid, next_name).await {
+                                                    Ok(()) => {
+                                                        rename_target.set(None);
+                                                        ok_msg.set(Some("账本名称已更新".to_string()));
+                                                        nonce.set(nonce() + 1);
+                                                        on_ledgers_changed.call(());
+                                                    }
+                                                    Err(e) => err_msg.set(Some(e.to_string())),
+                                                }
+                                            });
+                                        },
+                                        "保存"
+                                    }
+                                }
+                            }
+
+                            // Inline invite member form
+                            if is_inviting {
+                                div { style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--border);",
+                                    div { style: "display:grid;grid-template-columns:1fr 112px;gap:8px;margin-bottom:8px;",
+                                        input {
+                                            class: "input",
+                                            placeholder: "输入成员用户名（如 alice）",
+                                            value: "{invite_username}",
+                                            oninput: move |e| invite_username.set(e.value()),
+                                        }
+                                        select {
+                                            class: "select",
+                                            value: "{invite_role}",
+                                            onchange: move |e| invite_role.set(e.value()),
+                                            option { value: "editor", "共同记账" }
+                                            option { value: "viewer", "只读查看" }
+                                            option { value: "owner", "管理员" }
+                                        }
+                                    }
+                                    button {
+                                        class: "btn btn-primary btn-block",
+                                        style: "padding:8px 12px;font-size:13px;",
+                                        onclick: move |_| {
+                                            err_msg.set(None);
+                                            ok_msg.set(None);
+                                            let uname = invite_username();
+                                            let r = invite_role();
+                                            spawn(async move {
+                                                match api::add_ledger_member(lid, uname, r).await {
+                                                    Ok(added) => {
+                                                        invite_username.set(String::new());
+                                                        invite_target.set(None);
+                                                        ok_msg.set(Some(format!("已添加成员「{}」（@{}）", added.display_name, added.username)));
+                                                        nonce.set(nonce() + 1);
+                                                    }
+                                                    Err(e) => err_msg.set(Some(e.to_string())),
+                                                }
+                                            });
+                                        },
+                                        "确认添加成员"
+                                    }
+                                }
+                            }
+
+                            // Member list
+                            div { style: "margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px;",
+                                for m in ld.members {
+                                    {
+                                        let mid = m.user_id;
+                                        let mrole = m.role.clone();
+                                        let is_self_member = mid == current_user_id;
+                                        let m_role_label = role_label(&m.role);
+                                        rsx! {
+                                            div {
+                                                key: "mem-{lid}-{mid}",
+                                                style: "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--surface-muted);",
+                                                div { style: "min-width:0;flex:1;",
+                                                    div { style: "font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;",
+                                                        span { "{m.display_name}" }
+                                                        span { style: "font-weight:400;font-size:12px;color:var(--text-muted);", "@{m.username}" }
+                                                        if is_self_member {
+                                                            span { class: "badge", style: "background:rgba(16,185,129,0.12);color:var(--income);", "我" }
+                                                        }
+                                                    }
+                                                    div { style: "font-size:11px;color:var(--text-muted);margin-top:2px;",
+                                                        "加入于 {m.joined_at_local}"
+                                                    }
+                                                }
+                                                if is_owner && !is_self_member {
+                                                    div { style: "display:flex;align-items:center;gap:6px;",
+                                                        select {
+                                                            class: "select",
+                                                            style: "width:auto;padding:4px 8px;font-size:12px;",
+                                                            value: "{mrole}",
+                                                            onchange: move |e| {
+                                                                let next_r = e.value();
+                                                                err_msg.set(None);
+                                                                ok_msg.set(None);
+                                                                spawn(async move {
+                                                                    match api::update_ledger_member_role(lid, mid, next_r).await {
+                                                                        Ok(()) => {
+                                                                            ok_msg.set(Some("成员角色已更新".to_string()));
+                                                                            nonce.set(nonce() + 1);
+                                                                        }
+                                                                        Err(e) => err_msg.set(Some(e.to_string())),
+                                                                    }
+                                                                });
+                                                            },
+                                                            option { value: "owner", "管理员" }
+                                                            option { value: "editor", "共同记账" }
+                                                            option { value: "viewer", "只读查看" }
+                                                        }
+                                                        button {
+                                                            class: "icon-btn",
+                                                            style: "font-size:12px;padding:4px 8px;color:var(--expense);",
+                                                            onclick: move |_| {
+                                                                err_msg.set(None);
+                                                                ok_msg.set(None);
+                                                                spawn(async move {
+                                                                    match api::remove_ledger_member(lid, mid).await {
+                                                                        Ok(()) => {
+                                                                            ok_msg.set(Some("已移除成员".to_string()));
+                                                                            nonce.set(nonce() + 1);
+                                                                        }
+                                                                        Err(e) => err_msg.set(Some(e.to_string())),
+                                                                    }
+                                                                });
+                                                            },
+                                                            "移除"
+                                                        }
+                                                    }
+                                                } else {
+                                                    span { class: "badge", style: "background:var(--surface);color:var(--text-muted);", "{m_role_label}" }
+                                                }
                                             }
                                         }
                                     }
