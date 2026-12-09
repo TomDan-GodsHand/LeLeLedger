@@ -105,6 +105,6 @@ cargo test                      # 运行单元测试与集成测试
 
 ## Git 约定
 
-- `master` 为稳定分支，`dev` 为开发分支。
-- 合并到 `master` 并推送 `v*` 标签即触发自动发版。
+- 采用与 `TaTaTask` 一致的**单主线模式**：以 `master` 为唯一长期主分支，按需从 `master` 切出短期 `feature/*` / `fix/*` 分支开发并合并回 `master`（不维护长期 `dev` 分支）。
+- 在 `master` 上推送 `v*` 标签即触发自动发版。
 - SQLite 数据库文件（`*.db`、`*.db-shm`、`*.db-wal`）与本地密钥配置（`.env` 等）必须保持 gitignore，禁止提交到仓库。

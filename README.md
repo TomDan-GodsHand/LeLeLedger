@@ -63,5 +63,4 @@ cargo test
 
 ## 分支说明
 
-- `master`：稳定分支
-- `dev`：日常开发分支
+采用单主线模式：以 `master` 为唯一长期主分支，功能与修复按需使用短期 `feature/*`、`fix/*` 分支开发后合并回 `master`，在 `master` 打 `v*` 标签自动发版。
