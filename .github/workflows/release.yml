@@ -37,8 +37,8 @@ jobs:
       - name: Prepare release archive
         run: |
           mkdir -p dist/release
-          find target/dx -maxdepth 5
-          SERVER_BIN=$(find target/dx -type f -name "leleledger" -executable | head -n 1)
+          find target/dx -maxdepth 5 2>/dev/null || true
+          SERVER_BIN=$(find target/dx -type f \( -name "leleledger" -o -name "server" \) -executable | head -n 1)
           PUBLIC_DIR=$(find target/dx -type d -name "public" | head -n 1)
           echo "SERVER_BIN=$SERVER_BIN"
           echo "PUBLIC_DIR=$PUBLIC_DIR"
