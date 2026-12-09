@@ -387,7 +387,7 @@ pub async fn preview_parse_message(
         amount_cents: parsed.amount_cents,
         last4: parsed.last4,
         matched_account_id: matched_acc.map(|a| a.id),
-        matched_account_name: matched_acc.map(|a| a.name.clone()),
+        matched_account_name: matched_acc.map(|a| a.display_name().to_string()),
         matched_category_id: matched_cat.map(|c| c.id),
         matched_category_name: matched_cat.map(|c| c.name.clone()),
         merchant: parsed.merchant,

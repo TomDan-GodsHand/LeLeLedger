@@ -31,6 +31,8 @@ pub struct AccountDto {
     pub account_type: String,
     pub last4: Option<String>,
     pub alias: Option<String>,
+    pub card_number_masked: Option<String>,
+    pub has_card_number: bool,
     pub currency: String,
     pub initial_balance_cents: i64,
     pub current_balance_cents: i64,
@@ -39,12 +41,38 @@ pub struct AccountDto {
     pub is_archived: bool,
 }
 
+impl AccountDto {
+    /// Primary display name: alias if set and non-empty, otherwise full name.
+    pub fn display_name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    /// Dropdown label showing alias + full name when both are distinct.
+    pub fn select_label(&self) -> String {
+        match self
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != self.name.trim())
+        {
+            Some(alias) => format!("{}（{}）", alias, self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CreateAccountInput {
     pub ledger_id: i64,
     pub name: String,
     pub account_type: String,
+    pub alias: Option<String>,
     pub last4: Option<String>,
+    pub card_number: Option<String>,
     pub initial_balance_cents: i64,
     pub credit_limit_cents: Option<i64>,
 }
@@ -55,7 +83,11 @@ pub struct UpdateAccountInput {
     pub ledger_id: i64,
     pub name: String,
     pub account_type: String,
+    pub alias: Option<String>,
     pub last4: Option<String>,
+    pub card_number: Option<String>,
+    /// When false, keep existing stored encrypted card number untouched.
+    pub update_card_number: bool,
     pub initial_balance_cents: i64,
     pub credit_limit_cents: Option<i64>,
 }
@@ -226,6 +258,26 @@ pub struct CreateImapSourceInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OutlookDeviceAuthDto {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: i64,
+    pub interval: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompleteOutlookSourceInput {
+    pub ledger_id: i64,
+    pub name: String,
+    pub client_id: String,
+    pub tenant: String,
+    pub folder: String,
+    pub device_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ParseRuleDto {
     pub id: i64,
     pub ledger_id: i64,
@@ -380,6 +432,59 @@ pub fn parse_yuan_to_cents(input: &str) -> Result<i64, String> {
     Ok(if neg { -total } else { total })
 }
 
+pub fn is_card_account_type(t: &str) -> bool {
+    matches!(t, "debit_card" | "credit_card")
+}
+
+/// Normalize a bank card number input by stripping spaces and hyphens.
+/// Returns Ok(None) if empty, Ok(Some(digits)) if valid (8..=24 ASCII digits), or Err.
+pub fn normalize_card_number(raw: &str) -> Result<Option<String>, String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    if !cleaned.chars().all(|c| c.is_ascii_digit()) {
+        return Err("完整卡号只能包含数字（可带空格或连字符）".to_string());
+    }
+    if cleaned.len() < 8 || cleaned.len() > 24 {
+        return Err("完整卡号长度应为 8 至 24 位数字".to_string());
+    }
+    Ok(Some(cleaned))
+}
+
+pub fn extract_last4_from_card_number(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 4 {
+        Some(digits[digits.len() - 4..].to_string())
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub fn mask_card_number(digits: &str) -> String {
+    let len = digits.len();
+    if len >= 8 {
+        format!("{} **** **** {}", &digits[..4], &digits[len - 4..])
+    } else if len >= 4 {
+        format!("**** {}", &digits[len - 4..])
+    } else {
+        "****".to_string()
+    }
+}
+
+pub fn format_card_number_groups(digits: &str) -> String {
+    digits
+        .as_bytes()
+        .chunks(4)
+        .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn account_type_label(t: &str) -> &'static str {
     match t {
         "debit_card" => "储蓄卡",
@@ -415,5 +520,28 @@ mod tests {
         assert!(parse_yuan_to_cents("abc").is_err());
         assert_eq!(format_cents(3550), "35.50");
         assert_eq!(format_cents(-5), "-0.05");
+    }
+
+    #[test]
+    fn test_card_number_helpers() {
+        assert_eq!(normalize_card_number("   ").unwrap(), None);
+        assert_eq!(
+            normalize_card_number("6225 8812-3456 6288").unwrap(),
+            Some("6225881234566288".to_string())
+        );
+        assert!(normalize_card_number("6225abcd6288").is_err());
+        assert!(normalize_card_number("12345").is_err());
+        assert_eq!(
+            extract_last4_from_card_number("6225 8812 3456 6288").as_deref(),
+            Some("6288")
+        );
+        assert_eq!(
+            mask_card_number("6225881234566288"),
+            "6225 **** **** 6288"
+        );
+        assert_eq!(
+            format_card_number_groups("6225881234566288"),
+            "6225 8812 3456 6288"
+        );
     }
 }

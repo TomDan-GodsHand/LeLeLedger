@@ -7,5 +7,6 @@ pub mod imap_sync;
 pub mod ledger;
 pub mod llm;
 pub mod mcp;
+pub mod outlook_graph;
 pub mod parser;
 pub mod rest_api;

@@ -2,9 +2,9 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    format_cents, tx_type_label, AccountDto, CategoryDto, CreateImapSourceInput,
-    CreateParseRuleInput, InboundSourceDto, LlmConfigDto, ParseRuleDto, ParsedPreviewDto,
-    SaveLlmConfigInput, TransactionDto,
+    format_cents, tx_type_label, AccountDto, CategoryDto, CompleteOutlookSourceInput,
+    CreateImapSourceInput, CreateParseRuleInput, InboundSourceDto, LlmConfigDto,
+    OutlookDeviceAuthDto, ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, TransactionDto,
 };
 use crate::ui::icons::Icon;
 
@@ -195,12 +195,22 @@ fn ImapSourcesPanel(
     sources: Vec<InboundSourceDto>,
     on_updated: EventHandler<()>,
 ) -> Element {
+    let mut add_mode = use_signal(|| "imap");
     let mut name = use_signal(String::new);
     let mut host = use_signal(|| "imap.qq.com".to_string());
     let mut port = use_signal(|| "993".to_string());
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut folder = use_signal(|| "INBOX".to_string());
+
+    // Outlook Microsoft Graph API (Device Code Flow) state
+    let mut outlook_name = use_signal(|| "我的 Outlook 邮箱".to_string());
+    let mut outlook_client_id = use_signal(String::new);
+    let mut outlook_tenant = use_signal(|| "consumers".to_string());
+    let mut outlook_folder = use_signal(|| "inbox".to_string());
+    let mut device_auth = use_signal(|| Option::<OutlookDeviceAuthDto>::None);
+    let mut outlook_busy = use_signal(|| false);
+
     let mut status_msg = use_signal(|| Option::<String>::None);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut syncing_id = use_signal(|| Option::<i64>::None);
@@ -249,12 +259,25 @@ fn ImapSourcesPanel(
                     let sid = src.id;
                     let enabled = src.is_enabled;
                     let is_syncing = syncing_id() == Some(sid);
+                    let is_outlook = src.kind == "outlook_graph";
+                    let source_sub = if is_outlook {
+                        format!("{} · Microsoft Graph / {}", src.username, src.folder)
+                    } else {
+                        format!("{} · {}:{}/{}", src.username, src.imap_host, src.imap_port, src.folder)
+                    };
                     rsx! {
                         div { class: "card", key: "{sid}",
                             div { style: "display:flex;justify-content:space-between;align-items:center;",
                                 div {
                                     div { style: "font-weight:700;font-size:15px;",
                                         "{src.name}"
+                                        if is_outlook {
+                                            span {
+                                                class: "badge",
+                                                style: "background:var(--primary-soft);color:var(--primary);",
+                                                "Outlook Graph"
+                                            }
+                                        }
                                         span {
                                             class: "badge",
                                             style: if enabled { "background:rgba(16,185,129,0.14);color:var(--income);" } else { "background:var(--surface-muted);color:var(--text-muted);" },
@@ -262,7 +285,7 @@ fn ImapSourcesPanel(
                                         }
                                     }
                                     div { style: "font-size:12px;color:var(--text-muted);margin-top:3px;",
-                                        "{src.username} · {src.imap_host}:{src.imap_port}/{src.folder}"
+                                        "{source_sub}"
                                     }
                                     if let Some(ref ts) = src.last_synced_at {
                                         div { style: "font-size:11px;color:var(--text-muted);margin-top:2px;", "上次同步：{ts}" }
@@ -287,7 +310,7 @@ fn ImapSourcesPanel(
                                             match res {
                                                 Ok(rep) => {
                                                     status_msg.set(Some(format!(
-                                                        "同步完成：拉取 {} 封未读，新增 {} 笔账单，去重跳过 {}，忽略非账单 {}",
+                                                        "同步完成：拉取 {} 封邮件，新增 {} 笔账单，去重跳过 {}，忽略非账单 {}",
                                                         rep.fetched, rep.created_transactions, rep.skipped_duplicates, rep.ignored_non_bill
                                                     )));
                                                     on_updated.call(());
@@ -330,55 +353,196 @@ fn ImapSourcesPanel(
         }
 
         div { class: "card",
-            h3 { style: "margin:0 0 10px;font-size:15px;", "添加 IMAP 收账邮箱" }
-            div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;",
-                for (label, preset_host) in [
-                    ("QQ邮箱", "imap.qq.com"),
-                    ("163邮箱", "imap.163.com"),
-                    ("Outlook", "outlook.office365.com"),
-                    ("Gmail", "imap.gmail.com"),
-                ] {
-                    button {
-                        r#type: "button",
-                        class: if host() == preset_host { "attr-pill active" } else { "attr-pill" },
-                        onclick: move |_| {
-                            host.set(preset_host.to_string());
-                            port.set("993".to_string());
-                        },
-                        "{label}"
-                    }
+            h3 { style: "margin:0 0 10px;font-size:15px;", "添加收账邮箱" }
+            div { class: "segment", style: "margin-bottom:12px;",
+                button {
+                    r#type: "button",
+                    class: if add_mode() == "imap" { "seg-btn active" } else { "seg-btn" },
+                    onclick: move |_| add_mode.set("imap"),
+                    "IMAP（QQ / 163 / Gmail）"
+                }
+                button {
+                    r#type: "button",
+                    class: if add_mode() == "outlook" { "seg-btn active" } else { "seg-btn" },
+                    onclick: move |_| add_mode.set("outlook"),
+                    "Outlook（Graph API）"
                 }
             }
-            form { onsubmit: on_add,
+
+            if add_mode() == "imap" {
+                div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;",
+                    for (label, preset_host) in [
+                        ("QQ邮箱", "imap.qq.com"),
+                        ("163邮箱", "imap.163.com"),
+                        ("Gmail", "imap.gmail.com"),
+                    ] {
+                        button {
+                            r#type: "button",
+                            class: if host() == preset_host { "attr-pill active" } else { "attr-pill" },
+                            onclick: move |_| {
+                                host.set(preset_host.to_string());
+                                port.set("993".to_string());
+                            },
+                            "{label}"
+                        }
+                    }
+                }
+                form { onsubmit: on_add,
+                    div { class: "form-group",
+                        label { class: "form-label", "配置名称" }
+                        input { class: "input", placeholder: "例如：我的记账 QQ 邮箱", value: "{name}", oninput: move |e| name.set(e.value()), required: true }
+                    }
+                    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:10px;",
+                        div { class: "form-group",
+                            label { class: "form-label", "IMAP 服务器（TLS 993）" }
+                            input { class: "input", value: "{host}", oninput: move |e| host.set(e.value()), required: true }
+                        }
+                        div { class: "form-group",
+                            label { class: "form-label", "端口" }
+                            input { class: "input", value: "{port}", oninput: move |e| port.set(e.value()), required: true }
+                        }
+                    }
+                    div { class: "form-group",
+                        label { class: "form-label", "邮箱账号" }
+                        input { class: "input", placeholder: "name@qq.com", value: "{username}", oninput: move |e| username.set(e.value()), required: true }
+                    }
+                    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:10px;",
+                        div { class: "form-group",
+                            label { class: "form-label", "IMAP 授权码（AES-256 加密存储）" }
+                            input { class: "input", r#type: "password", placeholder: "请填写邮箱开启 IMAP 后生成的授权码", value: "{password}", oninput: move |e| password.set(e.value()), required: true }
+                        }
+                        div { class: "form-group",
+                            label { class: "form-label", "文件夹" }
+                            input { class: "input", value: "{folder}", oninput: move |e| folder.set(e.value()) }
+                        }
+                    }
+                    button { class: "btn btn-primary btn-block", r#type: "submit", "保存 IMAP 邮箱" }
+                }
+            } else {
+                div { style: "background:var(--surface-muted);border-radius:10px;padding:10px 12px;font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:12px;",
+                    div { style: "font-weight:600;color:var(--text);margin-bottom:4px;", "Microsoft Graph API（OAuth 2.0 设备码授权）配置提示：" }
+                    div { "1. 在 Microsoft Entra ID（Azure 门户）→ 应用注册新建应用，账户类型选「任何组织目录和个人 Microsoft 账户」。" }
+                    div { "2. 进入「身份验证」→ 高级设置，开启「允许公共客户端流（Allow public client flows）」。" }
+                    div { "3. 进入「API 权限」→ Microsoft Graph 委托权限，添加 Mail.Read、User.Read、offline_access。" }
+                }
                 div { class: "form-group",
                     label { class: "form-label", "配置名称" }
-                    input { class: "input", placeholder: "例如：我的记账 QQ 邮箱", value: "{name}", oninput: move |e| name.set(e.value()), required: true }
-                }
-                div { style: "display:grid;grid-template-columns:2fr 1fr;gap:10px;",
-                    div { class: "form-group",
-                        label { class: "form-label", "IMAP 服务器（TLS 993）" }
-                        input { class: "input", value: "{host}", oninput: move |e| host.set(e.value()), required: true }
-                    }
-                    div { class: "form-group",
-                        label { class: "form-label", "端口" }
-                        input { class: "input", value: "{port}", oninput: move |e| port.set(e.value()), required: true }
+                    input {
+                        class: "input",
+                        placeholder: "例如：我的 Outlook 邮箱",
+                        value: "{outlook_name}",
+                        oninput: move |e| outlook_name.set(e.value()),
                     }
                 }
                 div { class: "form-group",
-                    label { class: "form-label", "邮箱账号" }
-                    input { class: "input", placeholder: "name@qq.com", value: "{username}", oninput: move |e| username.set(e.value()), required: true }
+                    label { class: "form-label", "应用客户端 ID（Application / Client ID）" }
+                    input {
+                        class: "input",
+                        placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                        value: "{outlook_client_id}",
+                        oninput: move |e| outlook_client_id.set(e.value()),
+                    }
                 }
                 div { style: "display:grid;grid-template-columns:2fr 1fr;gap:10px;",
                     div { class: "form-group",
-                        label { class: "form-label", "IMAP 授权码（AES-256 加密存储）" }
-                        input { class: "input", r#type: "password", placeholder: "请填写邮箱开启 IMAP 后生成的授权码", value: "{password}", oninput: move |e| password.set(e.value()), required: true }
+                        label { class: "form-label", "账户类型（租户）" }
+                        select {
+                            class: "select",
+                            value: "{outlook_tenant}",
+                            onchange: move |e| outlook_tenant.set(e.value()),
+                            option { value: "consumers", "个人 Outlook / Hotmail / Live（consumers）" }
+                            option { value: "common", "个人 + Microsoft 365 工作/学校（common）" }
+                        }
                     }
                     div { class: "form-group",
                         label { class: "form-label", "文件夹" }
-                        input { class: "input", value: "{folder}", oninput: move |e| folder.set(e.value()) }
+                        input {
+                            class: "input",
+                            placeholder: "inbox",
+                            value: "{outlook_folder}",
+                            oninput: move |e| outlook_folder.set(e.value()),
+                        }
                     }
                 }
-                button { class: "btn btn-primary btn-block", r#type: "submit", "保存 IMAP 邮箱" }
+                button {
+                    r#type: "button",
+                    class: "btn btn-secondary btn-block",
+                    disabled: outlook_busy(),
+                    onclick: move |_| {
+                        err_msg.set(None);
+                        status_msg.set(None);
+                        outlook_busy.set(true);
+                        let cid = outlook_client_id();
+                        let ten = outlook_tenant();
+                        spawn(async move {
+                            let res = api::start_outlook_device_auth(ledger_id, cid, ten).await;
+                            outlook_busy.set(false);
+                            match res {
+                                Ok(dto) => device_auth.set(Some(dto)),
+                                Err(e) => err_msg.set(Some(e.to_string())),
+                            }
+                        });
+                    },
+                    if outlook_busy() { "请求中..." } else { "1. 获取微软设备授权码" }
+                }
+
+                if let Some(auth) = device_auth() {
+                    {
+                        let dev_code = auth.device_code.clone();
+                        let verify_url = auth.verification_uri.clone();
+                        let user_code = auth.user_code.clone();
+                        rsx! {
+                            div { style: "margin-top:12px;padding:12px;border-radius:12px;border:1px solid var(--primary);background:var(--primary-soft);",
+                                div { style: "font-size:13px;font-weight:600;color:var(--text);margin-bottom:6px;",
+                                    "请在新窗口打开微软验证页并输入下方授权码："
+                                }
+                                div { style: "margin-bottom:8px;font-size:13px;",
+                                    a {
+                                        href: "{verify_url}",
+                                        target: "_blank",
+                                        rel: "noopener noreferrer",
+                                        style: "color:var(--primary);font-weight:600;text-decoration:underline;",
+                                        "{verify_url}"
+                                    }
+                                }
+                                div { style: "font-family:monospace;font-size:22px;font-weight:700;letter-spacing:2px;color:var(--primary);background:var(--surface);padding:8px 12px;border-radius:8px;text-align:center;user-select:all;margin-bottom:10px;",
+                                    "{user_code}"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-primary btn-block",
+                                    disabled: outlook_busy(),
+                                    onclick: move |_| {
+                                        err_msg.set(None);
+                                        status_msg.set(None);
+                                        outlook_busy.set(true);
+                                        let input = CompleteOutlookSourceInput {
+                                            ledger_id,
+                                            name: outlook_name(),
+                                            client_id: outlook_client_id(),
+                                            tenant: outlook_tenant(),
+                                            folder: outlook_folder(),
+                                            device_code: dev_code.clone(),
+                                        };
+                                        spawn(async move {
+                                            let res = api::complete_outlook_device_auth(input).await;
+                                            outlook_busy.set(false);
+                                            match res {
+                                                Ok(_) => {
+                                                    device_auth.set(None);
+                                                    status_msg.set(Some("Outlook（Microsoft Graph API）已绑定并加密保存，后台每 3 分钟自动同步，也可点击「立即同步」测试。".to_string()));
+                                                    on_updated.call(());
+                                                }
+                                                Err(e) => err_msg.set(Some(e.to_string())),
+                                            }
+                                        });
+                                    },
+                                    if outlook_busy() { "验证绑定中..." } else { "2. 我已完成浏览器登录，确认绑定" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -659,7 +823,7 @@ fn RulesAndTestPanel(
                         select { class: "select", value: "{rule_acc_id().map(|v| v.to_string()).unwrap_or_default()}", onchange: move |e| rule_acc_id.set(e.value().parse::<i64>().ok()),
                             option { value: "", "按尾号自动" }
                             for acc in accounts.iter().filter(|a| !a.is_archived) {
-                                option { value: "{acc.id}", "{acc.name}" }
+                                option { value: "{acc.id}", "{acc.select_label()}" }
                             }
                         }
                     }

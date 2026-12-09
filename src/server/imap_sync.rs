@@ -18,6 +18,7 @@ use crate::models::{
 use crate::server::auth::{load_user_info, utc_rfc3339_to_local_parts};
 use crate::server::crypto::{decrypt_string, encrypt_string};
 use crate::server::ledger::ensure_ledger_access;
+use crate::server::outlook_graph::{self, OutlookGraphConfig};
 use crate::server::parser::{ingest_inbound_message, InboundMessage, IngestOutcome};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +28,13 @@ struct ImapConfig {
     username: String,
     password: String,
     folder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum EmailSourceConfig {
+    OutlookGraph(OutlookGraphConfig),
+    Imap(ImapConfig),
 }
 
 pub async fn list_inbound_sources(
@@ -51,27 +59,43 @@ pub async fn list_inbound_sources(
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let enc: String = r.get("config_encrypted");
-        let cfg: ImapConfig = decrypt_string(&enc)
+        let parsed_cfg = decrypt_string(&enc)
             .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or(ImapConfig {
-                host: String::new(),
-                port: 993,
-                username: String::new(),
-                password: String::new(),
-                folder: "INBOX".to_string(),
-            });
+            .and_then(|json| serde_json::from_str::<EmailSourceConfig>(&json).ok());
         let last_synced_at: Option<String> = r.get("last_synced_at");
         let last_synced_local = last_synced_at.map(|s| utc_rfc3339_to_local_parts(&s, &user.timezone).0);
+        let (kind, imap_host, imap_port, username, folder) = match parsed_cfg {
+            Some(EmailSourceConfig::OutlookGraph(cfg)) => (
+                "outlook_graph".to_string(),
+                format!("graph.microsoft.com ({})", cfg.tenant),
+                443,
+                cfg.email,
+                cfg.folder,
+            ),
+            Some(EmailSourceConfig::Imap(cfg)) => (
+                r.get::<String, _>("kind"),
+                cfg.host,
+                cfg.port,
+                cfg.username,
+                cfg.folder,
+            ),
+            None => (
+                r.get::<String, _>("kind"),
+                String::new(),
+                993,
+                String::new(),
+                "INBOX".to_string(),
+            ),
+        };
         out.push(InboundSourceDto {
             id: r.get("id"),
             ledger_id: r.get("default_ledger_id"),
-            kind: r.get("kind"),
+            kind,
             name: r.get("name"),
-            imap_host: cfg.host,
-            imap_port: cfg.port,
-            username: cfg.username,
-            folder: cfg.folder,
+            imap_host,
+            imap_port,
+            username,
+            folder,
             is_enabled: r.get::<i64, _>("is_enabled") != 0,
             last_synced_at: last_synced_local,
             last_error: r.get("last_error"),
@@ -182,7 +206,7 @@ pub async fn list_parse_rules(
     let rows = sqlx::query(
         r#"
         SELECT r.id, r.ledger_id, r.name, r.priority, r.sender_pattern, r.subject_pattern,
-               r.body_pattern, r.tx_type, r.account_id, a.name AS account_name,
+               r.body_pattern, r.tx_type, r.account_id, COALESCE(NULLIF(TRIM(a.alias), ''), a.name) AS account_name,
                r.category_id, c.name AS category_name, r.auto_confirm, r.is_enabled
         FROM parse_rules r
         LEFT JOIN accounts a ON a.id = r.account_id
@@ -402,11 +426,36 @@ pub async fn sync_imap_source_now(
 
     let enc: String = row.get("config_encrypted");
     let json = decrypt_string(&enc)?;
-    let cfg: ImapConfig =
+    let cfg: EmailSourceConfig =
         serde_json::from_str(&json).map_err(|e| format!("解析邮箱配置 JSON 失败: {e}"))?;
 
     let mut report = SyncReportDto::default();
-    let fetched = match fetch_unseen_emails(&cfg).await {
+    let fetched_res = match cfg {
+        EmailSourceConfig::Imap(imap_cfg) => fetch_unseen_emails(&imap_cfg).await,
+        EmailSourceConfig::OutlookGraph(mut graph_cfg) => {
+            match outlook_graph::fetch_recent_messages(&mut graph_cfg).await {
+                Ok((msgs, mutated)) => {
+                    if mutated
+                        && let Ok(new_json) = serde_json::to_string(&graph_cfg)
+                        && let Ok(new_enc) = encrypt_string(&new_json)
+                    {
+                        let now = Utc::now().to_rfc3339();
+                        let _ = sqlx::query(
+                            "UPDATE inbound_sources SET config_encrypted = ?, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&new_enc)
+                        .bind(&now)
+                        .bind(source_id)
+                        .execute(pool)
+                        .await;
+                    }
+                    Ok(msgs)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let fetched = match fetched_res {
         Ok(msgs) => msgs,
         Err(err) => {
             let now = Utc::now().to_rfc3339();

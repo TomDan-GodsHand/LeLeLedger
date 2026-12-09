@@ -359,7 +359,7 @@ pub fn TransactionEditorView(
                             option { value: "", "未指定" }
                             for acc in accounts.iter().filter(|a| !a.is_archived || account_id() == Some(a.id)) {
                                 option { value: "{acc.id}",
-                                    if acc.is_archived { "{acc.name}（已归档）" } else { "{acc.name}" }
+                                    if acc.is_archived { "{acc.select_label()}（已归档）" } else { "{acc.select_label()}" }
                                 }
                             }
                         }
@@ -376,7 +376,7 @@ pub fn TransactionEditorView(
                                 option { value: "", "请选择" }
                                 for acc in accounts.iter().filter(|a| !a.is_archived || to_account_id() == Some(a.id)) {
                                     option { value: "{acc.id}",
-                                        if acc.is_archived { "{acc.name}（已归档）" } else { "{acc.name}" }
+                                        if acc.is_archived { "{acc.select_label()}（已归档）" } else { "{acc.select_label()}" }
                                     }
                                 }
                             }
@@ -858,7 +858,7 @@ pub fn RefundSheet(
                             option { value: "", "未指定" }
                             for acc in accounts.iter().filter(|a| !a.is_archived || to_account_id() == Some(a.id)) {
                                 option { value: "{acc.id}",
-                                    if acc.is_archived { "{acc.name}（已归档）" } else { "{acc.name}" }
+                                    if acc.is_archived { "{acc.select_label()}（已归档）" } else { "{acc.select_label()}" }
                                 }
                             }
                         }

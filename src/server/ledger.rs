@@ -4,11 +4,13 @@ use chrono::{Datelike, TimeZone, Utc};
 use sqlx::{Row, SqlitePool};
 
 use crate::models::{
+    extract_last4_from_card_number, is_card_account_type, mask_card_number, normalize_card_number,
     AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto, CreateAccountInput,
     CreateCategoryInput, MonthlySummaryDto, MonthlyTrendPointDto, SaveTransactionInput,
     StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto, UpdateAccountInput, UserInfo,
 };
 use crate::server::auth::{local_str_to_utc_rfc3339, parse_user_tz, utc_rfc3339_to_local_parts};
+use crate::server::crypto::{decrypt_string, encrypt_string};
 
 pub async fn ensure_ledger_access(
     pool: &SqlitePool,
@@ -51,6 +53,7 @@ pub async fn list_accounts(
             a.account_type,
             a.last4,
             a.alias,
+            a.card_number_encrypted,
             a.currency,
             a.initial_balance_cents,
             a.credit_limit_cents,
@@ -95,6 +98,16 @@ pub async fn list_accounts(
         .map(|r| {
             let initial: i64 = r.get("initial_balance_cents");
             let delta: i64 = r.get("delta_cents");
+            let card_enc: Option<String> = r.get("card_number_encrypted");
+            let has_card_number = card_enc
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let card_number_masked = card_enc
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|enc| decrypt_string(enc).ok())
+                .map(|digits| mask_card_number(&digits));
             AccountDto {
                 id: r.get("id"),
                 ledger_id: r.get("ledger_id"),
@@ -102,6 +115,8 @@ pub async fn list_accounts(
                 account_type: r.get("account_type"),
                 last4: r.get("last4"),
                 alias: r.get("alias"),
+                card_number_masked,
+                has_card_number,
                 currency: r.get("currency"),
                 initial_balance_cents: initial,
                 current_balance_cents: initial + delta,
@@ -111,6 +126,32 @@ pub async fn list_accounts(
             }
         })
         .collect())
+}
+
+pub async fn get_account_card_number(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    account_id: i64,
+) -> Result<Option<String>, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+    let row = sqlx::query(
+        "SELECT card_number_encrypted FROM accounts WHERE id = ? AND ledger_id = ?",
+    )
+    .bind(account_id)
+    .bind(ledger_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("查询卡号失败: {}", e))?;
+
+    let Some(row) = row else {
+        return Err("账户不存在".to_string());
+    };
+    let enc: Option<String> = row.get("card_number_encrypted");
+    match enc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cipher) => decrypt_string(cipher).map(Some),
+        None => Ok(None),
+    }
 }
 
 pub async fn create_account(
@@ -123,16 +164,44 @@ pub async fn create_account(
     if name.is_empty() {
         return Err("账户名称不能为空".to_string());
     }
-    let last4 = input
-        .last4
+    let alias = input
+        .alias
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let is_card = is_card_account_type(&input.account_type);
+    let normalized_card = if is_card {
+        match input.card_number.as_deref() {
+            Some(raw) => normalize_card_number(raw)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let card_number_encrypted = match normalized_card.as_deref() {
+        Some(digits) => Some(encrypt_string(digits)?),
+        None => None,
+    };
+
+    let last4 = match normalized_card
+        .as_deref()
+        .and_then(extract_last4_from_card_number)
+    {
+        Some(l4) => Some(l4),
+        None => input
+            .last4
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
     let now = Utc::now().to_rfc3339();
 
     let res = sqlx::query(
         r#"
-        INSERT INTO accounts (ledger_id, owner_user_id, name, account_type, last4, currency, initial_balance_cents, credit_limit_cents, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?)
+        INSERT INTO accounts (
+            ledger_id, owner_user_id, name, account_type, last4, alias, card_number_encrypted,
+            currency, initial_balance_cents, credit_limit_cents, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?)
         "#,
     )
     .bind(input.ledger_id)
@@ -140,6 +209,8 @@ pub async fn create_account(
     .bind(name)
     .bind(input.account_type)
     .bind(last4)
+    .bind(alias)
+    .bind(card_number_encrypted)
     .bind(input.initial_balance_cents)
     .bind(input.credit_limit_cents)
     .bind(&now)
@@ -161,30 +232,86 @@ pub async fn update_account(
     if name.is_empty() {
         return Err("账户名称不能为空".to_string());
     }
-    let last4 = input
-        .last4
+    let alias = input
+        .alias
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let is_card = is_card_account_type(&input.account_type);
     let now = Utc::now().to_rfc3339();
 
-    sqlx::query(
-        r#"
-        UPDATE accounts
-        SET name = ?, account_type = ?, last4 = ?, initial_balance_cents = ?, credit_limit_cents = ?, updated_at = ?
-        WHERE id = ? AND ledger_id = ?
-        "#,
-    )
-    .bind(name)
-    .bind(input.account_type)
-    .bind(last4)
-    .bind(input.initial_balance_cents)
-    .bind(input.credit_limit_cents)
-    .bind(now)
-    .bind(input.id)
-    .bind(input.ledger_id)
-    .execute(pool)
-    .await
-    .map_err(|e| format!("更新账户失败: {}", e))?;
+    if !is_card || input.update_card_number {
+        let normalized_card = if is_card {
+            match input.card_number.as_deref() {
+                Some(raw) => normalize_card_number(raw)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let card_number_encrypted = match normalized_card.as_deref() {
+            Some(digits) => Some(encrypt_string(digits)?),
+            None => None,
+        };
+        let last4 = match normalized_card
+            .as_deref()
+            .and_then(extract_last4_from_card_number)
+        {
+            Some(l4) => Some(l4),
+            None => input
+                .last4
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE accounts
+            SET name = ?, account_type = ?, last4 = ?, alias = ?, card_number_encrypted = ?,
+                initial_balance_cents = ?, credit_limit_cents = ?, updated_at = ?
+            WHERE id = ? AND ledger_id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(input.account_type)
+        .bind(last4)
+        .bind(alias)
+        .bind(card_number_encrypted)
+        .bind(input.initial_balance_cents)
+        .bind(input.credit_limit_cents)
+        .bind(now)
+        .bind(input.id)
+        .bind(input.ledger_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("更新账户失败: {}", e))?;
+    } else {
+        let last4 = input
+            .last4
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        sqlx::query(
+            r#"
+            UPDATE accounts
+            SET name = ?, account_type = ?, last4 = ?, alias = ?,
+                initial_balance_cents = ?, credit_limit_cents = ?, updated_at = ?
+            WHERE id = ? AND ledger_id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(input.account_type)
+        .bind(last4)
+        .bind(alias)
+        .bind(input.initial_balance_cents)
+        .bind(input.credit_limit_cents)
+        .bind(now)
+        .bind(input.id)
+        .bind(input.ledger_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("更新账户失败: {}", e))?;
+    }
     Ok(())
 }
 
@@ -535,9 +662,9 @@ pub async fn list_transactions(
             t.id,
             t.ledger_id,
             t.account_id,
-            a.name AS account_name,
+            COALESCE(NULLIF(TRIM(a.alias), ''), a.name) AS account_name,
             t.to_account_id,
-            a2.name AS to_account_name,
+            COALESCE(NULLIF(TRIM(a2.alias), ''), a2.name) AS to_account_name,
             t.category_id,
             c.name AS category_name,
             c.icon AS category_icon,
@@ -1048,9 +1175,9 @@ pub async fn get_account_detail(
             t.id,
             t.ledger_id,
             t.account_id,
-            a.name AS account_name,
+            COALESCE(NULLIF(TRIM(a.alias), ''), a.name) AS account_name,
             t.to_account_id,
-            a2.name AS to_account_name,
+            COALESCE(NULLIF(TRIM(a2.alias), ''), a2.name) AS to_account_name,
             t.category_id,
             c.name AS category_name,
             c.icon AS category_icon,

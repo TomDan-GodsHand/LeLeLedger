@@ -1,11 +1,11 @@
 use dioxus::prelude::*;
 
 use crate::models::{
-    AccountDetailDto, AccountDto, ApiTokenDto, CategoryDto, CreateAccountInput,
-    CreateCategoryInput, CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto,
-    InboundSourceDto, LlmConfigDto, MonthlySummaryDto, ParseRuleDto, ParsedPreviewDto,
-    SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
-    TransactionDto, UpdateAccountInput, UserInfo,
+    AccountDetailDto, AccountDto, ApiTokenDto, CategoryDto, CompleteOutlookSourceInput,
+    CreateAccountInput, CreateCategoryInput, CreateImapSourceInput, CreateParseRuleInput,
+    CreatedApiTokenDto, InboundSourceDto, LlmConfigDto, MonthlySummaryDto, OutlookDeviceAuthDto,
+    ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto,
+    SyncReportDto, TagDto, TransactionDto, UpdateAccountInput, UserInfo,
 };
 
 #[server]
@@ -148,6 +148,20 @@ pub async fn list_accounts(ledger_id: i64) -> Result<Vec<AccountDto>, ServerFnEr
         .await
         .map_err(ServerFnError::new)?;
     crate::server::ledger::list_accounts(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_account_card_number(
+    ledger_id: i64,
+    account_id: i64,
+) -> Result<Option<String>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::get_account_card_number(pool, &user, ledger_id, account_id)
         .await
         .map_err(ServerFnError::new)
 }
@@ -403,6 +417,34 @@ pub async fn create_imap_source(input: CreateImapSourceInput) -> Result<i64, Ser
         .await
         .map_err(ServerFnError::new)?;
     crate::server::imap_sync::create_imap_source(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn start_outlook_device_auth(
+    ledger_id: i64,
+    client_id: String,
+    tenant: String,
+) -> Result<OutlookDeviceAuthDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::outlook_graph::start_device_auth(pool, &user, ledger_id, client_id, tenant)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn complete_outlook_device_auth(
+    input: CompleteOutlookSourceInput,
+) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::outlook_graph::complete_device_auth_and_save(pool, &user, input)
         .await
         .map_err(ServerFnError::new)
 }

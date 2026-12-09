@@ -4,8 +4,10 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    account_type_label, format_cents, parse_yuan_to_cents, tx_type_label, AccountDetailDto,
-    AccountDto, AccountTxEntryDto, CreateAccountInput, TransactionDto, UpdateAccountInput,
+    account_type_label, extract_last4_from_card_number, format_card_number_groups, format_cents,
+    is_card_account_type, normalize_card_number, parse_yuan_to_cents, tx_type_label,
+    AccountDetailDto, AccountDto, AccountTxEntryDto, CreateAccountInput, TransactionDto,
+    UpdateAccountInput,
 };
 use crate::ui::home::format_money_or_mask;
 use crate::ui::icons::{account_type_icon_key, normalize_icon_key, Icon};
@@ -138,7 +140,7 @@ pub fn AccountsGroupedView(
                                                     }
                                                     div { class: "tx-body",
                                                         div { class: "tx-title",
-                                                            "{acc.name}"
+                                                            "{acc.display_name()}"
                                                             if let Some(ref l4) = acc.last4 {
                                                                 span { class: "badge", style: "background:var(--primary-soft);color:var(--primary);",
                                                                     "尾号 {l4}"
@@ -146,7 +148,11 @@ pub fn AccountsGroupedView(
                                                             }
                                                         }
                                                         div { class: "tx-sub",
-                                                            "{account_type_label(&acc.account_type)} · {acc.tx_count} 笔流水"
+                                                            if acc.alias.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != acc.name.trim()).is_some() {
+                                                                "{acc.name} · {account_type_label(&acc.account_type)} · {acc.tx_count} 笔流水"
+                                                            } else {
+                                                                "{account_type_label(&acc.account_type)} · {acc.tx_count} 笔流水"
+                                                            }
                                                         }
                                                     }
                                                     div { class: "tx-right",
@@ -193,7 +199,7 @@ pub fn AccountsGroupedView(
                                 rsx! {
                                     div { class: "tx-item", key: "{acc.id}", style: "cursor:default;opacity:0.85;",
                                         div { class: "tx-body",
-                                            div { class: "tx-title", "{acc.name}" }
+                                            div { class: "tx-title", "{acc.display_name()}" }
                                             div { class: "tx-sub",
                                                 "{account_type_label(&acc.account_type)} · {acc.tx_count} 笔流水 · 余额 ¥{format_cents(acc.current_balance_cents)}"
                                             }
@@ -240,7 +246,7 @@ pub fn AccountsGroupedView(
                             class: "sheet-panel",
                             onclick: move |ev| ev.stop_propagation(),
                             div { class: "sheet-header",
-                                h3 { class: "sheet-title", "确认彻底删除账户「{acc.name}」？" }
+                                h3 { class: "sheet-title", "确认彻底删除账户「{acc.display_name()}」？" }
                             }
                             p { style: "font-size:14px;color:var(--text-muted);line-height:1.6;margin:0 0 14px;",
                                 "该账户没有关联任何流水，彻底删除后无法恢复。请确认是否继续？"
@@ -283,10 +289,35 @@ pub fn AccountDetailView(
     on_changed: EventHandler<()>,
 ) -> Element {
     let mut show_adjust_sheet = use_signal(|| false);
+    let mut show_full_card = use_signal(|| false);
+    let mut full_card_number = use_signal(|| Option::<String>::None);
+    let mut loading_card = use_signal(|| false);
     let acc = detail.account.clone();
+    let acc_id = acc.id;
+    let acc_ledger_id = acc.ledger_id;
     let avail_credit = acc
         .credit_limit_cents
         .map(|lim| lim + acc.current_balance_cents);
+    let has_distinct_alias = acc
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != acc.name.trim())
+        .is_some();
+
+    let card_display_text = if show_full_card() {
+        if let Some(ref num) = full_card_number() {
+            format!("卡号：{}", format_card_number_groups(num))
+        } else {
+            "卡号：加载中...".to_string()
+        }
+    } else {
+        format!(
+            "卡号：{}",
+            acc.card_number_masked.as_deref().unwrap_or("****")
+        )
+    };
+    let card_eye_icon = if show_full_card() { "eye-off" } else { "eye" };
 
     let mut by_month: BTreeMap<String, Vec<AccountTxEntryDto>> = BTreeMap::new();
     for entry in detail.entries {
@@ -299,9 +330,40 @@ pub fn AccountDetailView(
     rsx! {
         div { class: "hero-card",
             div { class: "hero-top",
-                span { "{acc.currency} 余额（{account_type_label(&acc.account_type)}）" }
+                if has_distinct_alias {
+                    span { "{acc.name} · {account_type_label(&acc.account_type)}" }
+                } else {
+                    span { "{acc.currency} 余额（{account_type_label(&acc.account_type)}）" }
+                }
                 if let Some(ref l4) = acc.last4 {
                     span { "尾号 {l4}" }
+                }
+            }
+            if acc.has_card_number {
+                div { style: "display:flex;align-items:center;gap:8px;margin-top:6px;font-size:13px;opacity:0.92;font-variant-numeric:tabular-nums;",
+                    span { "{card_display_text}" }
+                    button {
+                        class: "hero-eye-btn",
+                        style: "width:24px;height:24px;",
+                        title: if show_full_card() { "隐藏完整卡号" } else { "查看完整卡号" },
+                        onclick: move |_| {
+                            if show_full_card() {
+                                show_full_card.set(false);
+                                return;
+                            }
+                            show_full_card.set(true);
+                            if full_card_number().is_none() && !loading_card() {
+                                loading_card.set(true);
+                                spawn(async move {
+                                    if let Ok(num) = api::get_account_card_number(acc_ledger_id, acc_id).await {
+                                        full_card_number.set(num);
+                                    }
+                                    loading_card.set(false);
+                                });
+                            }
+                        },
+                        Icon { name: card_eye_icon, size: 13 }
+                    }
                 }
             }
             div { class: "hero-amount-row",
@@ -483,7 +545,7 @@ fn BalanceAdjustSheet(
     let ledger_id = account.ledger_id;
     let account_id = account.id;
     let cur_str = format_cents(account.current_balance_cents);
-    let acc_name = account.name.clone();
+    let acc_name = account.display_name().to_string();
 
     let mut target_str = use_signal(move || cur_str);
     let mut note = use_signal(|| "余额变更差额".to_string());
@@ -584,6 +646,8 @@ pub fn AddAccountSheet(
 ) -> Element {
     let mut selected_type = use_signal(|| Option::<String>::None);
     let mut name = use_signal(String::new);
+    let mut alias = use_signal(String::new);
+    let mut card_number = use_signal(String::new);
     let mut last4 = use_signal(String::new);
     let mut initial_yuan = use_signal(|| String::from("0"));
     let mut limit_yuan = use_signal(String::new);
@@ -606,6 +670,18 @@ pub fn AddAccountSheet(
                 return;
             }
         };
+        let is_card = is_card_account_type(&acc_type);
+        let normalized_card = if is_card {
+            match normalize_card_number(&card_number()) {
+                Ok(v) => v,
+                Err(e) => {
+                    err_msg.set(Some(e));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let credit_limit_cents = if acc_type == "credit_card" && !limit_yuan().trim().is_empty() {
             match parse_yuan_to_cents(&limit_yuan()) {
                 Ok(v) if v > 0 => Some(v),
@@ -622,11 +698,17 @@ pub fn AddAccountSheet(
             ledger_id,
             name: name(),
             account_type: acc_type,
+            alias: if is_card && !alias().trim().is_empty() {
+                Some(alias())
+            } else {
+                None
+            },
             last4: if last4().trim().is_empty() {
                 None
             } else {
                 Some(last4())
             },
+            card_number: normalized_card,
             initial_balance_cents: init_cents,
             credit_limit_cents,
         };
@@ -688,14 +770,60 @@ pub fn AddAccountSheet(
                         div { class: "alert-error", "{err}" }
                     }
                     form { onsubmit: on_submit,
-                        div { class: "form-group",
-                            label { class: "form-label", "账户名称" }
-                            input {
-                                class: "input",
-                                placeholder: "例如：招商银行信用卡 / 工资卡",
-                                value: "{name}",
-                                oninput: move |e| name.set(e.value()),
-                                required: true,
+                        if selected_type().as_deref().map(is_card_account_type).unwrap_or(false) {
+                            div { class: "form-group",
+                                label { class: "form-label", "账户全称" }
+                                input {
+                                    class: "input",
+                                    placeholder: if selected_type().as_deref() == Some("credit_card") {
+                                        "例如：招商银行经典白金信用卡"
+                                    } else {
+                                        "例如：招商银行一卡通"
+                                    },
+                                    value: "{name}",
+                                    oninput: move |e| name.set(e.value()),
+                                    required: true,
+                                }
+                            }
+                            div { class: "form-group",
+                                label { class: "form-label", "账户别称（可选）" }
+                                input {
+                                    class: "input",
+                                    placeholder: if selected_type().as_deref() == Some("credit_card") {
+                                        "例如：招行白金（留空则显示全称）"
+                                    } else {
+                                        "例如：工资卡（留空则显示全称）"
+                                    },
+                                    value: "{alias}",
+                                    oninput: move |e| alias.set(e.value()),
+                                }
+                            }
+                            div { class: "form-group",
+                                label { class: "form-label", "完整卡号（可选，加密存储）" }
+                                input {
+                                    class: "input",
+                                    placeholder: "输入完整银行卡号，将自动提取后 4 位尾号",
+                                    autocomplete: "off",
+                                    value: "{card_number}",
+                                    oninput: move |e| {
+                                        let v = e.value();
+                                        if let Some(l4) = extract_last4_from_card_number(&v) {
+                                            last4.set(l4);
+                                        }
+                                        card_number.set(v);
+                                    },
+                                }
+                            }
+                        } else {
+                            div { class: "form-group",
+                                label { class: "form-label", "账户名称" }
+                                input {
+                                    class: "input",
+                                    placeholder: "例如：支付宝 / 微信零钱 / 现金",
+                                    value: "{name}",
+                                    oninput: move |e| name.set(e.value()),
+                                    required: true,
+                                }
                             }
                         }
                         div { style: "display:grid;grid-template-columns:1fr 1fr;gap:10px;",
@@ -754,8 +882,10 @@ pub fn AccountEditorSheet(
     let ledger_id = account.ledger_id;
     let tx_count = account.tx_count;
     let init_name = account.name.clone();
+    let init_alias = account.alias.clone().unwrap_or_default();
     let init_type = account.account_type.clone();
     let init_last4 = account.last4.clone().unwrap_or_default();
+    let init_has_card = account.has_card_number;
     let init_balance_str = format_cents(account.initial_balance_cents);
     let init_limit_str = account
         .credit_limit_cents
@@ -763,13 +893,30 @@ pub fn AccountEditorSheet(
         .unwrap_or_default();
 
     let mut name = use_signal(move || init_name);
+    let mut alias = use_signal(move || init_alias);
     let mut acc_type = use_signal(move || init_type);
+    let mut card_number = use_signal(String::new);
+    let mut card_number_loaded = use_signal(move || !init_has_card);
+    let mut card_number_dirty = use_signal(|| false);
     let mut last4 = use_signal(move || init_last4);
     let mut initial_yuan = use_signal(move || init_balance_str);
     let mut limit_yuan = use_signal(move || init_limit_str);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut saving = use_signal(|| false);
     let mut confirm_mode = use_signal(|| Option::<&'static str>::None);
+
+    use_effect(move || {
+        if init_has_card {
+            spawn(async move {
+                if let Ok(Some(num)) = api::get_account_card_number(ledger_id, acc_id).await {
+                    if !card_number_dirty() {
+                        card_number.set(format_card_number_groups(&num));
+                    }
+                    card_number_loaded.set(true);
+                }
+            });
+        }
+    });
 
     let on_submit = move |ev: FormEvent| {
         ev.prevent_default();
@@ -783,6 +930,19 @@ pub fn AccountEditorSheet(
                 err_msg.set(Some(e));
                 return;
             }
+        };
+        let is_card = is_card_account_type(&acc_type());
+        let should_update_card = !is_card || card_number_dirty() || card_number_loaded();
+        let normalized_card = if is_card && should_update_card {
+            match normalize_card_number(&card_number()) {
+                Ok(v) => v,
+                Err(e) => {
+                    err_msg.set(Some(e));
+                    return;
+                }
+            }
+        } else {
+            None
         };
         let credit_limit_cents = if acc_type() == "credit_card" && !limit_yuan().trim().is_empty() {
             match parse_yuan_to_cents(&limit_yuan()) {
@@ -800,11 +960,18 @@ pub fn AccountEditorSheet(
             ledger_id,
             name: name(),
             account_type: acc_type(),
+            alias: if is_card && !alias().trim().is_empty() {
+                Some(alias())
+            } else {
+                None
+            },
             last4: if last4().trim().is_empty() {
                 None
             } else {
                 Some(last4())
             },
+            card_number: normalized_card,
+            update_card_number: should_update_card,
             initial_balance_cents: init_cents,
             credit_limit_cents,
         };
@@ -837,8 +1004,42 @@ pub fn AccountEditorSheet(
                 }
                 form { onsubmit: on_submit,
                     div { class: "form-group",
-                        label { class: "form-label", "账户名称" }
+                        label { class: "form-label",
+                            if is_card_account_type(&acc_type()) { "账户全称" } else { "账户名称" }
+                        }
                         input { class: "input", value: "{name}", oninput: move |e| name.set(e.value()), required: true }
+                    }
+                    if is_card_account_type(&acc_type()) {
+                        div { class: "form-group",
+                            label { class: "form-label", "账户别称（可选）" }
+                            input {
+                                class: "input",
+                                placeholder: "例如：工资卡 / 招行白金（留空则显示全称）",
+                                value: "{alias}",
+                                oninput: move |e| alias.set(e.value()),
+                            }
+                        }
+                        div { class: "form-group",
+                            label { class: "form-label", "完整卡号（可选，加密存储）" }
+                            input {
+                                class: "input",
+                                placeholder: if init_has_card && !card_number_loaded() {
+                                    "正在读取已保存卡号..."
+                                } else {
+                                    "输入完整银行卡号，将自动提取后 4 位尾号"
+                                },
+                                autocomplete: "off",
+                                value: "{card_number}",
+                                oninput: move |e| {
+                                    let v = e.value();
+                                    card_number_dirty.set(true);
+                                    if let Some(l4) = extract_last4_from_card_number(&v) {
+                                        last4.set(l4);
+                                    }
+                                    card_number.set(v);
+                                },
+                            }
+                        }
                     }
                     div { style: "display:grid;grid-template-columns:1fr 1fr;gap:10px;",
                         div { class: "form-group",

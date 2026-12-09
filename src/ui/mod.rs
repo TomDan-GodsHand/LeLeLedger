@@ -365,7 +365,7 @@ fn MainWorkspace(
     let appbar_title = if in_account_detail {
         current_detail_account
             .as_ref()
-            .map(|a| a.name.clone())
+            .map(|a| a.display_name().to_string())
             .unwrap_or_else(|| "账户详情".to_string())
     } else {
         match drawer_view() {
