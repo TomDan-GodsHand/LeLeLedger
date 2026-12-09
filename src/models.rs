@@ -303,6 +303,26 @@ pub struct CreatedApiTokenDto {
     pub raw_token: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LlmConfigDto {
+    pub ledger_id: i64,
+    pub is_enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SaveLlmConfigInput {
+    pub ledger_id: i64,
+    pub is_enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    /// Empty means keep existing stored key (or no key for local Ollama)
+    pub api_key: String,
+    pub clear_api_key: bool,
+}
+
 /// Format integer cents as display string, e.g. 12345 -> "123.45", -50 -> "-0.50".
 pub fn format_cents(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };

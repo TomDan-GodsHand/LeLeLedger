@@ -3,7 +3,8 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::models::{
     format_cents, tx_type_label, AccountDto, CategoryDto, CreateImapSourceInput,
-    CreateParseRuleInput, InboundSourceDto, ParseRuleDto, ParsedPreviewDto, TransactionDto,
+    CreateParseRuleInput, InboundSourceDto, LlmConfigDto, ParseRuleDto, ParsedPreviewDto,
+    SaveLlmConfigInput, TransactionDto,
 };
 use crate::ui::icons::Icon;
 
@@ -401,6 +402,57 @@ fn RulesAndTestPanel(
     let mut preview = use_signal(|| Option::<ParsedPreviewDto>::None);
     let mut test_msg = use_signal(|| Option::<String>::None);
 
+    // LLM fallback config state
+    let mut llm_enabled = use_signal(|| false);
+    let mut llm_base_url = use_signal(|| "https://api.deepseek.com/v1".to_string());
+    let mut llm_model = use_signal(|| "deepseek-chat".to_string());
+    let mut llm_api_key = use_signal(String::new);
+    let mut llm_has_key = use_signal(|| false);
+    let mut llm_msg = use_signal(|| Option::<String>::None);
+
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(cfg) = api::get_llm_config(ledger_id).await {
+                let LlmConfigDto {
+                    is_enabled,
+                    base_url,
+                    model,
+                    has_api_key,
+                    ..
+                } = cfg;
+                llm_enabled.set(is_enabled);
+                llm_base_url.set(base_url);
+                llm_model.set(model);
+                llm_has_key.set(has_api_key);
+            }
+        });
+    });
+
+    let on_save_llm = move |ev: FormEvent| {
+        ev.prevent_default();
+        llm_msg.set(None);
+        let input = SaveLlmConfigInput {
+            ledger_id,
+            is_enabled: llm_enabled(),
+            base_url: llm_base_url(),
+            model: llm_model(),
+            api_key: llm_api_key(),
+            clear_api_key: false,
+        };
+        spawn(async move {
+            match api::save_llm_config(input).await {
+                Ok(()) => {
+                    if !llm_api_key().trim().is_empty() {
+                        llm_has_key.set(true);
+                    }
+                    llm_api_key.set(String::new());
+                    llm_msg.set(Some("AI 兜底解析配置已加密保存。".to_string()));
+                }
+                Err(e) => llm_msg.set(Some(format!("保存失败：{e}"))),
+            }
+        });
+    };
+
     // Create rule state
     let mut rule_name = use_signal(String::new);
     let mut body_pattern = use_signal(String::new);
@@ -511,6 +563,67 @@ fn RulesAndTestPanel(
                         div { style: "color:var(--expense);", "{p.error.as_deref().unwrap_or(\"未匹配\")}" }
                     }
                 }
+            }
+        }
+
+        // OpenAI-compatible LLM Fallback Config Card
+        div { class: "card",
+            div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;",
+                h3 { style: "margin:0;font-size:15px;", "AI 兜底解析（OpenAI 兼容）" }
+                button {
+                    r#type: "button",
+                    class: if llm_enabled() { "attr-pill active" } else { "attr-pill" },
+                    onclick: move |_| llm_enabled.set(!llm_enabled()),
+                    if llm_enabled() { "已启用" } else { "未启用" }
+                }
+            }
+            p { style: "margin:0 0 10px;font-size:12px;color:var(--text-muted);",
+                "当自定义规则与内置规则均未命中时，自动调用配置的 LLM 接口提取结构化账单（API Key 采用 AES-256 加密存储）。"
+            }
+            div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;",
+                for (label, url, mdl) in [
+                    ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+                    ("通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+                    ("本地 Ollama", "http://127.0.0.1:11434/v1", "qwen2.5:7b"),
+                ] {
+                    button {
+                        r#type: "button",
+                        class: if llm_base_url() == url { "attr-pill active" } else { "attr-pill" },
+                        onclick: move |_| {
+                            llm_base_url.set(url.to_string());
+                            llm_model.set(mdl.to_string());
+                        },
+                        "{label}"
+                    }
+                }
+            }
+            if let Some(msg) = llm_msg() {
+                div { style: "font-size:12px;color:var(--primary);font-weight:600;margin-bottom:8px;", "{msg}" }
+            }
+            form { onsubmit: on_save_llm,
+                div { class: "form-group",
+                    label { class: "form-label", "Base URL" }
+                    input { class: "input", value: "{llm_base_url}", oninput: move |e| llm_base_url.set(e.value()) }
+                }
+                div { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px;",
+                    div { class: "form-group",
+                        label { class: "form-label", "模型名称" }
+                        input { class: "input", value: "{llm_model}", oninput: move |e| llm_model.set(e.value()) }
+                    }
+                    div { class: "form-group",
+                        label { class: "form-label",
+                            if llm_has_key() { "API Key（已保存，留空不修改）" } else { "API Key（Ollama 可留空）" }
+                        }
+                        input {
+                            class: "input",
+                            r#type: "password",
+                            placeholder: if llm_has_key() { "••••••••" } else { "sk-..." },
+                            value: "{llm_api_key}",
+                            oninput: move |e| llm_api_key.set(e.value()),
+                        }
+                    }
+                }
+                button { class: "btn btn-primary btn-block", r#type: "submit", "保存 AI 兜底配置" }
             }
         }
 

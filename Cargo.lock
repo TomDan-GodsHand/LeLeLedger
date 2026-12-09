@@ -2440,6 +2440,7 @@ dependencies = [
  "mail-parser",
  "rand 0.8.8",
  "regex",
+ "reqwest",
  "rustls-pki-types",
  "serde",
  "serde_json",

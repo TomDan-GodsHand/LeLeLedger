@@ -311,8 +311,28 @@ pub async fn preview_parse_message(
     let accounts = list_accounts(pool, user, ledger_id).await?;
     let categories = list_categories(pool, user, ledger_id).await?;
 
-    let Some(parsed) = parse_message_core(sender, subject, body, Utc::now(), &user.timezone, &rules)
-    else {
+    let mut parsed_opt =
+        parse_message_core(sender, subject, body, Utc::now(), &user.timezone, &rules);
+    let mut llm_err: Option<String> = None;
+    if parsed_opt.is_none() {
+        match crate::server::llm::extract_bill_with_llm(
+            pool,
+            ledger_id,
+            sender,
+            subject,
+            body,
+            Utc::now(),
+            &user.timezone,
+        )
+        .await
+        {
+            Ok(Some(bill)) => parsed_opt = Some(bill),
+            Ok(None) => {}
+            Err(e) => llm_err = Some(e),
+        }
+    }
+
+    let Some(parsed) = parsed_opt else {
         return Ok(ParsedPreviewDto {
             matched: false,
             matched_rule: String::new(),
@@ -327,7 +347,11 @@ pub async fn preview_parse_message(
             occurred_local: String::new(),
             suggested_tags: vec![],
             auto_confirm: false,
-            error: Some("未匹配到金额或账单规则，可在上方新增自定义规则".to_string()),
+            error: Some(
+                llm_err.unwrap_or_else(|| {
+                    "未匹配到金额或账单规则，可新增自定义规则或启用 AI 兜底解析".to_string()
+                }),
+            ),
         });
     };
 
@@ -446,14 +470,42 @@ pub async fn ingest_inbound_message(
     let raw_id = raw_res.last_insert_rowid();
 
     let rules = load_enabled_rules(pool, msg.ledger_id).await?;
-    let Some(parsed) = parse_message_core(
+    let mut parsed_opt = parse_message_core(
         &msg.sender,
         &msg.subject,
         &msg.body_text,
         msg.received_at_utc,
         &user.timezone,
         &rules,
-    ) else {
+    );
+    if parsed_opt.is_none() {
+        match crate::server::llm::extract_bill_with_llm(
+            pool,
+            msg.ledger_id,
+            &msg.sender,
+            &msg.subject,
+            &msg.body_text,
+            msg.received_at_utc,
+            &user.timezone,
+        )
+        .await
+        {
+            Ok(Some(bill)) => parsed_opt = Some(bill),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = sqlx::query(
+                    "UPDATE raw_messages SET parse_status = 'failed', parse_error = ? WHERE id = ?",
+                )
+                .bind(&e)
+                .bind(raw_id)
+                .execute(pool)
+                .await;
+                return Err(e);
+            }
+        }
+    }
+
+    let Some(parsed) = parsed_opt else {
         let _ = sqlx::query("UPDATE raw_messages SET parse_status = 'ignored' WHERE id = ?")
             .bind(raw_id)
             .execute(pool)

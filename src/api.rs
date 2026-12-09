@@ -3,8 +3,9 @@ use dioxus::prelude::*;
 use crate::models::{
     AccountDetailDto, AccountDto, ApiTokenDto, CategoryDto, CreateAccountInput,
     CreateCategoryInput, CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto,
-    InboundSourceDto, MonthlySummaryDto, ParseRuleDto, ParsedPreviewDto, SaveTransactionInput,
-    StatsOverviewDto, SyncReportDto, TagDto, TransactionDto, UpdateAccountInput, UserInfo,
+    InboundSourceDto, LlmConfigDto, MonthlySummaryDto, ParseRuleDto, ParsedPreviewDto,
+    SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
+    TransactionDto, UpdateAccountInput, UserInfo,
 };
 
 #[server]
@@ -565,6 +566,28 @@ pub async fn revoke_api_token(token_id: i64) -> Result<(), ServerFnError> {
         .await
         .map_err(ServerFnError::new)?;
     crate::server::external_auth::revoke_api_token(pool, &user, token_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn get_llm_config(ledger_id: i64) -> Result<LlmConfigDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::llm::get_llm_config(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn save_llm_config(input: SaveLlmConfigInput) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::llm::save_llm_config(pool, &user, input)
         .await
         .map_err(ServerFnError::new)
 }
