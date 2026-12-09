@@ -1,20 +1,23 @@
 [Unit]
 Description=LeLeLedger Self-Hosted Accounting Web App
-After=network-online.target
-Wants=network-online.target
+After=network.target
 
 [Service]
 Type=simple
+WorkingDirectory=/opt/leleledger
+ExecStart=/opt/leleledger/leleledger
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+SyslogIdentifier=leleledger
 User=leleledger
 Group=leleledger
-WorkingDirectory=/opt/leleledger
 EnvironmentFile=-/opt/leleledger/.env
 Environment=IP=127.0.0.1
-Environment=PORT=8080
+Environment=PORT=9878
 Environment=LELELEDGER_REVERSE_PROXY=true
-ExecStart=/opt/leleledger/leleledger
-Restart=on-failure
-RestartSec=5
+StandardOutput=journal
+StandardError=journal
 NoNewPrivileges=true
 PrivateTmp=true
 
