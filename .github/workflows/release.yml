@@ -22,23 +22,34 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - name: Verify server and wasm32 compilation
+        run: |
+          cargo check --features server
+          cargo check --features web --target wasm32-unknown-unknown
+          cargo test --features server
+
       - name: Install Dioxus CLI (dx)
         uses: taiki-e/install-action@v2
         with:
-          tool: dioxus-cli
+          tool: dioxus-cli@0.7.9
 
       - name: Build release bundle
         env:
           LELELEDGER_VERSION: ${{ env.VERSION }}
         run: |
-          dx build --release --platform web
+          dx --version
+          dx bundle --release --platform web --fullstack --verbose
 
       - name: Prepare release archive
         run: |
           mkdir -p dist/release
-          BUNDLE_DIR="target/dx/leleledger/release/web"
-          cp "$BUNDLE_DIR/leleledger" dist/release/
-          cp -r "$BUNDLE_DIR/public" dist/release/
+          find target/dx -maxdepth 4
+          SERVER_BIN=$(find target/dx/leleledger/release/web -maxdepth 3 -type f -name "leleledger" | head -n 1)
+          PUBLIC_DIR=$(find target/dx/leleledger/release/web -maxdepth 3 -type d -name "public" | head -n 1)
+          echo "SERVER_BIN=$SERVER_BIN"
+          echo "PUBLIC_DIR=$PUBLIC_DIR"
+          cp "$SERVER_BIN" dist/release/leleledger
+          cp -r "$PUBLIC_DIR" dist/release/public
           cp deploy/leleledger.service dist/release/
           cp .env.example dist/release/
           cd dist/release
