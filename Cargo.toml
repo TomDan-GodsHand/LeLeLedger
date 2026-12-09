@@ -1,6 +1,6 @@
 [package]
 name = "leleledger"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 
 [dependencies]
@@ -33,6 +33,7 @@ futures-util = { version = "0.3", optional = true }
 aes-gcm = { version = "0.10", optional = true }
 base64 = { version = "0.22", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+ring = { version = "0.17", optional = true }
 
 [features]
 default = []
@@ -63,6 +64,7 @@ server = [
     "dep:aes-gcm",
     "dep:base64",
     "dep:reqwest",
+    "dep:ring",
 ]
 
 [profile.release]

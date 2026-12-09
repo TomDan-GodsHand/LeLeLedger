@@ -563,11 +563,45 @@ pub fn SettingsPageView(
     let mut nonce = use_signal(|| 0u64);
     let mut export_include_pending = use_signal(|| false);
 
+    // Web Push notification state
+    let mut push_vapid_pub = use_signal(String::new);
+    let mut push_device_count = use_signal(|| 0i64);
+    let mut push_this_subscribed = use_signal(|| false);
+    let mut push_supported = use_signal(|| true);
+    let mut push_busy = use_signal(|| false);
+    let mut push_ok_msg = use_signal(|| Option::<String>::None);
+    let mut push_err_msg = use_signal(|| Option::<String>::None);
+
     use_effect(move || {
         let _n = nonce();
         spawn(async move {
             if let Ok(list) = api::list_api_tokens().await {
                 tokens.set(list);
+            }
+            if let Ok(st) = api::get_web_push_status().await {
+                push_vapid_pub.set(st.vapid_public_key);
+                push_device_count.set(st.subscribed_devices);
+            }
+            if let Ok(val) = document::eval(
+                r#"
+                if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+                    return { supported: false, subscribed: false };
+                }
+                try {
+                    const reg = await navigator.serviceWorker.ready;
+                    const sub = await reg.pushManager.getSubscription();
+                    return { supported: true, subscribed: !!sub };
+                } catch (_) {
+                    return { supported: true, subscribed: false };
+                }
+                "#,
+            )
+            .await
+            {
+                let supported = val.get("supported").and_then(|v| v.as_bool()).unwrap_or(false);
+                let subscribed = val.get("subscribed").and_then(|v| v.as_bool()).unwrap_or(false);
+                push_supported.set(supported);
+                push_this_subscribed.set(subscribed);
             }
         });
     });
@@ -624,6 +658,182 @@ pub fn SettingsPageView(
                     onclick: move |_| on_logout.call(()),
                     Icon { name: "log-out", size: 16 }
                     "退出登录"
+                }
+            }
+        }
+
+        // Web Push Notification Card
+        div { class: "card",
+            div { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;",
+                h3 { style: "margin:0;font-size:16px;display:inline-flex;align-items:center;gap:6px;",
+                    Icon { name: "bell", size: 16 }
+                    "推送通知（Web Push）"
+                }
+                span { class: "badge", style: "background:var(--primary-soft);color:var(--primary);",
+                    "已订阅 {push_device_count()} 台设备"
+                }
+            }
+            div { style: "font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:12px;",
+                "开启后，邮件或 Webhook 自动记账识别到新账单时，即使未打开网页也会向本设备推送通知。"
+            }
+
+            if let Some(err) = push_err_msg() {
+                div { class: "alert-error", style: "margin-bottom:10px;", "{err}" }
+            }
+            if let Some(msg) = push_ok_msg() {
+                div { style: "margin-bottom:10px;padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:var(--income);font-size:13px;",
+                    "{msg}"
+                }
+            }
+
+            if !push_supported() {
+                div { style: "font-size:12px;color:var(--text-muted);",
+                    "当前浏览器环境不支持 Web Push（需 HTTPS 且非隐私模式）。"
+                }
+            } else {
+                div { class: "btn-row",
+                    if push_this_subscribed() {
+                        button {
+                            class: "btn btn-secondary",
+                            style: "flex:1;",
+                            disabled: push_busy(),
+                            onclick: move |_| {
+                                push_err_msg.set(None);
+                                push_ok_msg.set(None);
+                                push_busy.set(true);
+                                spawn(async move {
+                                    let res = document::eval(
+                                        r#"
+                                        try {
+                                            const reg = await navigator.serviceWorker.ready;
+                                            const sub = await reg.pushManager.getSubscription();
+                                            if (!sub) return { ok: true, endpoint: "" };
+                                            const ep = sub.endpoint;
+                                            await sub.unsubscribe();
+                                            return { ok: true, endpoint: ep };
+                                        } catch (e) {
+                                            return { ok: false, error: String(e) };
+                                        }
+                                        "#,
+                                    )
+                                    .await;
+                                    match res {
+                                        Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+                                            let ep = v.get("endpoint").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                            if !ep.is_empty() {
+                                                let _ = api::delete_web_push_subscription(ep).await;
+                                            }
+                                            push_this_subscribed.set(false);
+                                            push_ok_msg.set(Some("已关闭本设备的推送通知".to_string()));
+                                            nonce.set(nonce() + 1);
+                                        }
+                                        Ok(v) => {
+                                            let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("取消订阅失败");
+                                            push_err_msg.set(Some(err.to_string()));
+                                        }
+                                        Err(e) => push_err_msg.set(Some(format!("取消订阅失败: {:?}", e))),
+                                    }
+                                    push_busy.set(false);
+                                });
+                            },
+                            "关闭本设备通知"
+                        }
+                    } else {
+                        button {
+                            class: "btn btn-primary",
+                            style: "flex:1;",
+                            disabled: push_busy() || push_vapid_pub().is_empty(),
+                            onclick: move |_| {
+                                push_err_msg.set(None);
+                                push_ok_msg.set(None);
+                                push_busy.set(true);
+                                let vapid_pub = push_vapid_pub();
+                                spawn(async move {
+                                    let js = format!(
+                                        r#"
+                                        try {{
+                                            const perm = await Notification.requestPermission();
+                                            if (perm !== 'granted') {{
+                                                return {{ ok: false, error: '通知权限被拒绝，请在浏览器站点设置中允许通知' }};
+                                            }}
+                                            const reg = await navigator.serviceWorker.register('/sw.js');
+                                            await navigator.serviceWorker.ready;
+                                            const b64 = "{vapid_pub}".replace(/-/g, '+').replace(/_/g, '/');
+                                            const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+                                            const raw = atob(b64 + pad);
+                                            const key = new Uint8Array(raw.length);
+                                            for (let i = 0; i < raw.length; i++) key[i] = raw.charCodeAt(i);
+                                            let sub = await reg.pushManager.getSubscription();
+                                            if (!sub) {{
+                                                sub = await reg.pushManager.subscribe({{
+                                                    userVisibleOnly: true,
+                                                    applicationServerKey: key
+                                                }});
+                                            }}
+                                            const json = sub.toJSON();
+                                            return {{
+                                                ok: true,
+                                                endpoint: json.endpoint || '',
+                                                p256dh: (json.keys && json.keys.p256dh) || '',
+                                                auth: (json.keys && json.keys.auth) || '',
+                                                userAgent: navigator.userAgent || ''
+                                            }};
+                                        }} catch (e) {{
+                                            return {{ ok: false, error: String(e) }};
+                                        }}
+                                        "#
+                                    );
+                                    match document::eval(&js).await {
+                                        Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+                                            let ep = v.get("endpoint").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                            let p256dh = v.get("p256dh").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                            let auth = v.get("auth").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                            let ua = v.get("userAgent").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                            match api::save_web_push_subscription(ep, p256dh, auth, ua).await {
+                                                Ok(()) => {
+                                                    push_this_subscribed.set(true);
+                                                    push_ok_msg.set(Some("已开启本设备推送通知！可点击「测试通知」验证".to_string()));
+                                                    nonce.set(nonce() + 1);
+                                                }
+                                                Err(e) => push_err_msg.set(Some(e.to_string())),
+                                            }
+                                        }
+                                        Ok(v) => {
+                                            let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("开启推送通知失败");
+                                            push_err_msg.set(Some(err.to_string()));
+                                        }
+                                        Err(e) => push_err_msg.set(Some(format!("浏览器订阅异常: {:?}", e))),
+                                    }
+                                    push_busy.set(false);
+                                });
+                            },
+                            if push_busy() { "正在开启..." } else { "开启本设备通知" }
+                        }
+                    }
+
+                    if push_device_count() > 0 {
+                        button {
+                            class: "btn btn-secondary",
+                            style: "flex:1;",
+                            disabled: push_busy(),
+                            onclick: move |_| {
+                                push_err_msg.set(None);
+                                push_ok_msg.set(None);
+                                push_busy.set(true);
+                                spawn(async move {
+                                    match api::send_test_web_push().await {
+                                        Ok(msg) => {
+                                            push_ok_msg.set(Some(msg));
+                                            nonce.set(nonce() + 1);
+                                        }
+                                        Err(e) => push_err_msg.set(Some(e.to_string())),
+                                    }
+                                    push_busy.set(false);
+                                });
+                            },
+                            "发送测试通知"
+                        }
+                    }
                 }
             }
         }

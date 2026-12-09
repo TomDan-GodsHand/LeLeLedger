@@ -54,6 +54,12 @@ pub struct LedgerDetailDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct WebPushStatusDto {
+    pub vapid_public_key: String,
+    pub subscribed_devices: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CreditCardStatusDto {
     /// Next statement date in MM-DD (e.g. "12-16")
     pub next_statement_mmdd: Option<String>,

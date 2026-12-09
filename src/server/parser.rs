@@ -616,6 +616,17 @@ pub async fn ingest_inbound_message(
         .execute(pool)
         .await;
 
+    crate::server::web_push::spawn_notify_auto_transaction(
+        pool.clone(),
+        msg.ledger_id,
+        tx_id,
+        parsed.tx_type,
+        parsed.amount_cents,
+        parsed.merchant,
+        status.to_string(),
+        possible_dup_id.is_some(),
+    );
+
     Ok(IngestOutcome::CreatedTransaction(tx_id))
 }
 

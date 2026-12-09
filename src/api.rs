@@ -6,7 +6,7 @@ use crate::models::{
     CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
     LedgerMemberDto, LlmConfigDto, MonthlySummaryDto, OutlookDeviceAuthDto, ParseRuleDto,
     ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto,
-    TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo,
+    TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo, WebPushStatusDto,
 };
 
 #[server]
@@ -1034,6 +1034,66 @@ pub async fn remove_ledger_member(
         .await
         .map_err(ServerFnError::new)?;
     crate::server::ledger::remove_member_from_ledger(pool, &user, ledger_id, target_user_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+// ============================================================================
+// Web Push Notifications
+// ============================================================================
+
+#[server]
+pub async fn get_web_push_status() -> Result<WebPushStatusDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    let vapid_public_key = crate::server::web_push::get_vapid_public_key(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    let subscribed_devices = crate::server::web_push::count_user_subscriptions(pool, user.id)
+        .await
+        .map_err(ServerFnError::new)?;
+    Ok(WebPushStatusDto {
+        vapid_public_key,
+        subscribed_devices,
+    })
+}
+
+#[server]
+pub async fn save_web_push_subscription(
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+    user_agent: String,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::web_push::save_subscription(pool, user.id, endpoint, p256dh, auth, user_agent)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_web_push_subscription(endpoint: String) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::web_push::remove_subscription(pool, user.id, endpoint)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn send_test_web_push() -> Result<String, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::web_push::send_test_push(pool, user.id)
         .await
         .map_err(ServerFnError::new)
 }

@@ -40,7 +40,7 @@ fn main() {
             let dioxus_router = dioxus::server::router(ui::App);
             let pwa_icon_bytes: &'static [u8] = include_bytes!("../assets/favicon.png");
             let pwa_sw_js: &'static str = r#"
-const CACHE_NAME = 'leleledger-static-v1';
+const CACHE_NAME = 'leleledger-static-v2';
 const STATIC_PREFIXES = ['/assets/', '/pwa-icon.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -77,6 +77,57 @@ self.addEventListener('fetch', (event) => {
         }
         return resp;
       });
+    })
+  );
+});
+
+self.addEventListener('push', (event) => {
+  let data = {
+    title: 'LeLeLedger 新通知',
+    body: '自动记账识别到新账单，点击查看',
+    url: '/?view=pending',
+    tag: 'leleledger-auto'
+  };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        data = Object.assign(data, parsed);
+      }
+    }
+  } catch (_) {
+    if (event.data) {
+      try { data.body = event.data.text(); } catch (_) {}
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
+      body: data.body,
+      icon: '/pwa-icon.png',
+      badge: '/pwa-icon.png',
+      tag: data.tag,
+      renotify: true,
+      data: { url: data.url || '/' }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          if ('navigate' in client) {
+            return client.navigate(targetUrl).then((c) => (c ? c.focus() : client.focus())).catch(() => client.focus());
+          }
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
     })
   );
 });

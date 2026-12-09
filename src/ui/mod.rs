@@ -351,6 +351,14 @@ fn MainWorkspace(
                 default_dt_input.set(dt_str);
                 refresh_nonce.set(refresh_nonce() + 1);
             }
+            if let Ok(val) = document::eval(
+                "return new URLSearchParams(window.location.search).get('view') || '';",
+            )
+            .await
+                && val.as_str() == Some("pending")
+            {
+                drawer_view.set(DrawerView::Pending);
+            }
         });
     });
 
