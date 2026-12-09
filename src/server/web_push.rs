@@ -320,9 +320,9 @@ async fn send_to_subscriptions(
     body_text: &str,
     url: &str,
     tag: &str,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, Vec<String>), String> {
     if subs.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, Vec::new()));
     }
 
     let keys = ensure_vapid_keys(pool).await?;
@@ -341,13 +341,16 @@ async fn send_to_subscriptions(
 
     let mut sent = 0usize;
     let mut failed = 0usize;
+    let mut details: Vec<String> = Vec::new();
     let now = Utc::now().to_rfc3339();
 
     for sub in subs {
+        let host = extract_origin(&sub.endpoint).unwrap_or_else(|_| "unknown".to_string());
         let auth_header = match build_vapid_auth_header(&keys, &sub.endpoint) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("WebPush VAPID header error: {}", e);
+                details.push(format!("{host}: VAPID错误({e})"));
                 failed += 1;
                 continue;
             }
@@ -357,6 +360,7 @@ async fn send_to_subscriptions(
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("WebPush encrypt error for sub {}: {}", sub.id, e);
+                    details.push(format!("{host}: 加密错误({e})"));
                     failed += 1;
                     continue;
                 }
@@ -375,7 +379,9 @@ async fn send_to_subscriptions(
 
         match resp {
             Ok(r) if r.status().is_success() => {
+                let code = r.status().as_u16();
                 sent += 1;
+                details.push(format!("{host} -> HTTP {code}"));
                 let _ = sqlx::query("UPDATE push_subscriptions SET last_used_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(sub.id)
@@ -383,7 +389,9 @@ async fn send_to_subscriptions(
                     .await;
             }
             Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {
+                let code = r.status().as_u16();
                 tracing::info!("Removing expired WebPush subscription {}", sub.id);
+                details.push(format!("{host} -> HTTP {code} (已清理失效订阅)"));
                 let _ = sqlx::query("DELETE FROM push_subscriptions WHERE id = ?")
                     .bind(sub.id)
                     .execute(pool)
@@ -391,24 +399,27 @@ async fn send_to_subscriptions(
                 failed += 1;
             }
             Ok(r) => {
-                let code = r.status();
+                let code = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
+                let short_txt: String = txt.chars().take(120).collect();
                 tracing::warn!(
                     "WebPush delivery rejected (sub {}): {} {}",
                     sub.id,
                     code,
-                    txt.chars().take(200).collect::<String>()
+                    short_txt
                 );
+                details.push(format!("{host} -> HTTP {code} {short_txt}"));
                 failed += 1;
             }
             Err(e) => {
                 tracing::warn!("WebPush network error (sub {}): {}", sub.id, e);
+                details.push(format!("{host} -> 网络错误({e})"));
                 failed += 1;
             }
         }
     }
 
-    Ok((sent, failed))
+    Ok((sent, failed, details))
 }
 
 pub async fn send_test_push(pool: &SqlitePool, user_id: i64) -> Result<String, String> {
@@ -434,7 +445,7 @@ pub async fn send_test_push(pool: &SqlitePool, user_id: i64) -> Result<String, S
         })
         .collect();
 
-    let (sent, failed) = send_to_subscriptions(
+    let (sent, failed, details) = send_to_subscriptions(
         pool,
         &subs,
         "LeLeLedger 推送测试",
@@ -444,13 +455,17 @@ pub async fn send_test_push(pool: &SqlitePool, user_id: i64) -> Result<String, S
     )
     .await?;
 
+    let detail_str = details.join("；");
     if sent == 0 {
-        return Err(format!("推送发送失败（{} 台设备未成功，请检查网络或重新开启通知）", failed));
+        return Err(format!("推送发送失败（{} 台失败）：{}", failed, detail_str));
     }
     if failed > 0 {
-        Ok(format!("已向 {} 台设备发送测试通知（{} 台失效已跳过）", sent, failed))
+        Ok(format!(
+            "已发送 {} 台（{} 台失败）：{}",
+            sent, failed, detail_str
+        ))
     } else {
-        Ok(format!("已向 {} 台设备发送测试通知", sent))
+        Ok(format!("已发送 {} 台：{}", sent, detail_str))
     }
 }
 

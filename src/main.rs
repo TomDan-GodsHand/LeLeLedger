@@ -41,7 +41,7 @@ fn main() {
             let pwa_icon_bytes: &'static [u8] = include_bytes!("../assets/favicon.png");
             let pwa_icon_192_bytes: &'static [u8] = include_bytes!("../assets/pwa-icon-192.png");
             let pwa_sw_js: &'static str = r#"
-const CACHE_NAME = 'leleledger-static-v3';
+const CACHE_NAME = 'leleledger-static-v4';
 const STATIC_PREFIXES = ['/assets/', '/pwa-icon.png', '/pwa-icon-192.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -222,7 +222,7 @@ self.addEventListener('notificationclick', (event) => {
                         (
                             [
                                 (http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-                                (http::header::CACHE_CONTROL, "no-cache"),
+                                (http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
                             ],
                             pwa_sw_js,
                         )

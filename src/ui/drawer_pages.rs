@@ -571,6 +571,7 @@ pub fn SettingsPageView(
     let mut push_busy = use_signal(|| false);
     let mut push_ok_msg = use_signal(|| Option::<String>::None);
     let mut push_err_msg = use_signal(|| Option::<String>::None);
+    let mut push_diag = use_signal(String::new);
 
     use_effect(move || {
         let _n = nonce();
@@ -585,14 +586,21 @@ pub fn SettingsPageView(
             if let Ok(val) = document::eval(
                 r#"
                 if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
-                    return { supported: false, subscribed: false };
+                    return { supported: false, subscribed: false, diag: '浏览器不支持 PushManager / Notification' };
                 }
                 try {
                     const reg = await navigator.serviceWorker.ready;
+                    await reg.update().catch(() => {});
                     const sub = await reg.pushManager.getSubscription();
-                    return { supported: true, subscribed: !!sub };
-                } catch (_) {
-                    return { supported: true, subscribed: false };
+                    const epHost = sub ? (new URL(sub.endpoint)).host : '未订阅';
+                    const swState = reg.active ? reg.active.state : '未激活';
+                    return {
+                        supported: true,
+                        subscribed: !!sub,
+                        diag: `权限:${Notification.permission} · SW:${swState} · 通道:${epHost}`
+                    };
+                } catch (e) {
+                    return { supported: true, subscribed: false, diag: String(e) };
                 }
                 "#,
             )
@@ -600,8 +608,10 @@ pub fn SettingsPageView(
             {
                 let supported = val.get("supported").and_then(|v| v.as_bool()).unwrap_or(false);
                 let subscribed = val.get("subscribed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let diag = val.get("diag").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 push_supported.set(supported);
                 push_this_subscribed.set(subscribed);
+                push_diag.set(diag);
             }
         });
     });
@@ -757,6 +767,7 @@ pub fn SettingsPageView(
                                                 return {{ ok: false, error: '通知权限被拒绝，请在浏览器站点设置中允许通知' }};
                                             }}
                                             const reg = await navigator.serviceWorker.register('/sw.js');
+                                            await reg.update().catch(() => {{}});
                                             await navigator.serviceWorker.ready;
                                             const b64 = "{vapid_pub}".replace(/-/g, '+').replace(/_/g, '/');
                                             const pad = '='.repeat((4 - (b64.length % 4)) % 4);
@@ -833,6 +844,51 @@ pub fn SettingsPageView(
                             },
                             "发送测试通知"
                         }
+                    }
+                }
+                div { style: "margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;",
+                    span { style: "font-size:11px;color:var(--text-muted);word-break:break-all;",
+                        "{push_diag()}"
+                    }
+                    button {
+                        class: "icon-btn",
+                        style: "font-size:11px;padding:4px 8px;",
+                        onclick: move |_| {
+                            push_err_msg.set(None);
+                            push_ok_msg.set(None);
+                            spawn(async move {
+                                let res = document::eval(
+                                    r#"
+                                    try {
+                                        if (Notification.permission !== 'granted') {
+                                            const p = await Notification.requestPermission();
+                                            if (p !== 'granted') return { ok: false, error: '系统通知权限未授予: ' + p };
+                                        }
+                                        const reg = await navigator.serviceWorker.ready;
+                                        await reg.showNotification('LeLeLedger 本地通知测试', {
+                                            body: '看到这条说明本设备系统通知与 Service Worker 均正常！',
+                                            icon: '/pwa-icon-192.png'
+                                        });
+                                        return { ok: true };
+                                    } catch (e) {
+                                        return { ok: false, error: String(e) };
+                                    }
+                                    "#,
+                                )
+                                .await;
+                                match res {
+                                    Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+                                        push_ok_msg.set(Some("已触发本地通知弹窗（不经推送云）".to_string()));
+                                    }
+                                    Ok(v) => {
+                                        let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("本地通知失败");
+                                        push_err_msg.set(Some(err.to_string()));
+                                    }
+                                    Err(e) => push_err_msg.set(Some(format!("本地通知异常: {:?}", e))),
+                                }
+                            });
+                        },
+                        "本地弹窗测试"
                     }
                 }
             }
