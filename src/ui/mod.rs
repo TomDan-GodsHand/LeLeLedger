@@ -15,6 +15,7 @@ use crate::models::{
 };
 use crate::ui::accounts::{
     AccountDetailView, AccountEditorSheet, AccountsGroupedView, AddAccountSheet,
+    QuickRepaymentSheet,
 };
 use crate::ui::auto_ledger::AutoLedgerView;
 use crate::ui::drawer_pages::{CategoriesAndTagsView, SettingsPageView};
@@ -298,6 +299,7 @@ fn MainWorkspace(
     let mut selected_account_id = use_signal(|| Option::<i64>::None);
     let mut account_detail = use_signal(|| Option::<AccountDetailDto>::None);
     let mut editing_account = use_signal(|| Option::<AccountDto>::None);
+    let mut quick_repay_account = use_signal(|| Option::<AccountDto>::None);
     let mut refunding_tx = use_signal(|| Option::<TransactionDto>::None);
 
     use_effect(move || {
@@ -565,6 +567,9 @@ fn MainWorkspace(
                                         preset_account_id.set(None);
                                         show_tx_sheet.set(true);
                                     },
+                                    on_quick_repay: move |acc: AccountDto| {
+                                        quick_repay_account.set(Some(acc));
+                                    },
                                     on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
                                 }
                             }
@@ -576,6 +581,9 @@ fn MainWorkspace(
                                     hide_amounts: hide_amounts(),
                                     on_toggle_hide: move |_| hide_amounts.set(!hide_amounts()),
                                     on_open_detail: move |aid: i64| selected_account_id.set(Some(aid)),
+                                    on_quick_repay: move |acc: AccountDto| {
+                                        quick_repay_account.set(Some(acc));
+                                    },
                                     on_changed: move |_| refresh_nonce.set(refresh_nonce() + 1),
                                 }
                             }
@@ -754,6 +762,20 @@ fn MainWorkspace(
                 on_close: move |_| show_add_account_sheet.set(false),
                 on_saved: move |_| {
                     show_add_account_sheet.set(false);
+                    refresh_nonce.set(refresh_nonce() + 1);
+                },
+            }
+        }
+
+        if let Some(card) = quick_repay_account() {
+            QuickRepaymentSheet {
+                ledger_id: active_ledger_id(),
+                credit_card: card,
+                accounts: accounts(),
+                default_datetime: default_dt_input(),
+                on_close: move |_| quick_repay_account.set(None),
+                on_saved: move |_| {
+                    quick_repay_account.set(None);
                     refresh_nonce.set(refresh_nonce() + 1);
                 },
             }

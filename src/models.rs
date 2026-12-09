@@ -23,6 +23,32 @@ pub struct LedgerInfo {
     pub role: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CreditCardStatusDto {
+    /// Next statement date in MM-DD (e.g. "12-16")
+    pub next_statement_mmdd: Option<String>,
+    /// Corresponding repayment date in MM-DD (e.g. "01-04")
+    pub next_repayment_mmdd: Option<String>,
+    /// Active closed statement due date in MM-DD (for quick repay prompt)
+    pub active_due_mmdd: Option<String>,
+    /// Current open billing cycle range label (e.g. "11.17 - 12.16")
+    pub current_cycle_label: Option<String>,
+    /// Current open billing cycle net spending in cents
+    pub current_cycle_expense_cents: i64,
+    /// Remaining due amount for the most recently closed statement in cents
+    pub remaining_due_cents: i64,
+    /// True when past statement close and there is remaining statement balance to repay
+    pub show_quick_repay: bool,
+    /// Days until the active repayment due date (0 = today, negative = overdue)
+    pub days_until_repayment: Option<i64>,
+    /// True when within user's configured repayment reminder window and remaining_due_cents > 0
+    pub is_reminder_due: bool,
+    /// Confirmed expense transactions on this card in the current calendar year
+    pub ytd_expense_tx_count: i64,
+    /// True when annual fee waiver target is configured and reached
+    pub is_annual_fee_waived: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AccountDto {
     pub id: i64,
@@ -37,6 +63,13 @@ pub struct AccountDto {
     pub initial_balance_cents: i64,
     pub current_balance_cents: i64,
     pub credit_limit_cents: Option<i64>,
+    pub statement_day: Option<i64>,
+    pub repayment_day: Option<i64>,
+    pub repayment_reminder_days: Option<i64>,
+    pub repayment_reminder_time: Option<String>,
+    pub annual_fee_cents: Option<i64>,
+    pub annual_fee_waiver_tx_count: Option<i64>,
+    pub credit_status: Option<CreditCardStatusDto>,
     pub tx_count: i64,
     pub is_archived: bool,
 }
@@ -75,6 +108,12 @@ pub struct CreateAccountInput {
     pub card_number: Option<String>,
     pub initial_balance_cents: i64,
     pub credit_limit_cents: Option<i64>,
+    pub statement_day: Option<i64>,
+    pub repayment_day: Option<i64>,
+    pub repayment_reminder_days: Option<i64>,
+    pub repayment_reminder_time: Option<String>,
+    pub annual_fee_cents: Option<i64>,
+    pub annual_fee_waiver_tx_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -90,6 +129,12 @@ pub struct UpdateAccountInput {
     pub update_card_number: bool,
     pub initial_balance_cents: i64,
     pub credit_limit_cents: Option<i64>,
+    pub statement_day: Option<i64>,
+    pub repayment_day: Option<i64>,
+    pub repayment_reminder_days: Option<i64>,
+    pub repayment_reminder_time: Option<String>,
+    pub annual_fee_cents: Option<i64>,
+    pub annual_fee_waiver_tx_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -221,6 +266,9 @@ pub struct AccountTxEntryDto {
     pub signed_delta_cents: i64,
     pub balance_after_cents: i64,
     pub year_month: String,
+    /// For credit cards with statement_day configured: sort key + display label (e.g. "11.17 - 12.16")
+    pub billing_cycle_key: Option<String>,
+    pub billing_cycle_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use sqlx::{Row, SqlitePool};
 
 use crate::models::{
     extract_last4_from_card_number, is_card_account_type, mask_card_number, normalize_card_number,
     AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto, CreateAccountInput,
-    CreateCategoryInput, MonthlySummaryDto, MonthlyTrendPointDto, SaveTransactionInput,
-    StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto, UpdateAccountInput, UserInfo,
+    CreateCategoryInput, CreditCardStatusDto, MonthlySummaryDto, MonthlyTrendPointDto,
+    SaveTransactionInput, StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto,
+    UpdateAccountInput, UserInfo,
 };
 use crate::server::auth::{local_str_to_utc_rfc3339, parse_user_tz, utc_rfc3339_to_local_parts};
 use crate::server::crypto::{decrypt_string, encrypt_string};
@@ -37,6 +38,183 @@ pub async fn ensure_ledger_access(
     Ok(())
 }
 
+fn shift_year_month(year: i32, month: u32, delta_months: i32) -> (i32, u32) {
+    let total = year * 12 + (month as i32 - 1) + delta_months;
+    let new_year = total.div_euclid(12);
+    let new_month = (total.rem_euclid(12) + 1) as u32;
+    (new_year, new_month)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (ny, nm) = shift_year_month(year, month, 1);
+    let first_next = NaiveDate::from_ymd_opt(ny, nm, 1).expect("valid first of next month");
+    first_next
+        .pred_opt()
+        .expect("valid last day of month")
+        .day()
+}
+
+fn clamp_date(year: i32, month: u32, day: u32) -> NaiveDate {
+    let max_d = days_in_month(year, month);
+    NaiveDate::from_ymd_opt(year, month, day.clamp(1, max_d)).expect("valid clamped date")
+}
+
+/// Returns `(cycle_start, cycle_end)` inclusive for the billing cycle containing `date`.
+fn billing_cycle_for_date(date: NaiveDate, statement_day: u32) -> (NaiveDate, NaiveDate) {
+    let this_month_stmt = clamp_date(date.year(), date.month(), statement_day);
+    if date <= this_month_stmt {
+        let (py, pm) = shift_year_month(date.year(), date.month(), -1);
+        let prev_stmt = clamp_date(py, pm, statement_day);
+        let start = prev_stmt.succ_opt().unwrap_or(prev_stmt);
+        (start, this_month_stmt)
+    } else {
+        let (ny, nm) = shift_year_month(date.year(), date.month(), 1);
+        let next_stmt = clamp_date(ny, nm, statement_day);
+        let start = this_month_stmt.succ_opt().unwrap_or(this_month_stmt);
+        (start, next_stmt)
+    }
+}
+
+/// Given a statement closing date, compute its corresponding repayment due date.
+fn repayment_date_for_statement(
+    stmt_end: NaiveDate,
+    statement_day: u32,
+    repayment_day: u32,
+) -> NaiveDate {
+    if repayment_day > statement_day {
+        clamp_date(stmt_end.year(), stmt_end.month(), repayment_day)
+    } else {
+        let (ny, nm) = shift_year_month(stmt_end.year(), stmt_end.month(), 1);
+        clamp_date(ny, nm, repayment_day)
+    }
+}
+
+fn format_mmdd(d: NaiveDate) -> String {
+    format!("{:02}-{:02}", d.month(), d.day())
+}
+
+fn format_cycle_label(start: NaiveDate, end: NaiveDate) -> String {
+    format!(
+        "{:02}.{:02} - {:02}.{:02}",
+        start.month(),
+        start.day(),
+        end.month(),
+        end.day()
+    )
+}
+
+fn validate_day_opt(val: Option<i64>, field_label: &str) -> Result<Option<i64>, String> {
+    match val {
+        None => Ok(None),
+        Some(d) if (1..=31).contains(&d) => Ok(Some(d)),
+        Some(_) => Err(format!("{field_label}应为 1 至 31 之间的整数")),
+    }
+}
+
+fn validate_reminder_time(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(s) = raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 2 {
+        return Err("还款提醒时间格式应为 HH:MM".to_string());
+    }
+    let hh: u32 = parts[0]
+        .parse()
+        .map_err(|_| "还款提醒时间格式应为 HH:MM".to_string())?;
+    let mm: u32 = parts[1]
+        .parse()
+        .map_err(|_| "还款提醒时间格式应为 HH:MM".to_string())?;
+    if hh >= 24 || mm >= 60 {
+        return Err("还款提醒时间格式应为 HH:MM".to_string());
+    }
+    Ok(Some(format!("{hh:02}:{mm:02}")))
+}
+
+#[derive(Debug, Clone)]
+struct CardTxLite {
+    local_date: NaiveDate,
+    signed_delta_cents: i64,
+    is_expense: bool,
+}
+
+fn compute_credit_card_status(
+    today: NaiveDate,
+    initial_balance_cents: i64,
+    current_balance_cents: i64,
+    statement_day: Option<i64>,
+    repayment_day: Option<i64>,
+    repayment_reminder_days: Option<i64>,
+    annual_fee_waiver_tx_count: Option<i64>,
+    txs: &[CardTxLite],
+) -> CreditCardStatusDto {
+    let ytd_expense_tx_count = txs
+        .iter()
+        .filter(|t| t.is_expense && t.local_date.year() == today.year())
+        .count() as i64;
+    let is_annual_fee_waived = annual_fee_waiver_tx_count
+        .is_some_and(|target| target > 0 && ytd_expense_tx_count >= target);
+
+    let mut status = CreditCardStatusDto {
+        ytd_expense_tx_count,
+        is_annual_fee_waived,
+        ..Default::default()
+    };
+
+    let Some(stmt_d) = statement_day.filter(|d| (1..=31).contains(d)).map(|d| d as u32) else {
+        return status;
+    };
+
+    let (open_start, open_end) = billing_cycle_for_date(today, stmt_d);
+    let last_stmt_end = open_start.pred_opt().unwrap_or(open_start);
+
+    status.next_statement_mmdd = Some(format_mmdd(open_end));
+    status.current_cycle_label = Some(format_cycle_label(open_start, open_end));
+
+    let mut balance_at_last_stmt = initial_balance_cents;
+    let mut repaid_after_stmt = 0i64;
+    let mut open_cycle_delta = 0i64;
+
+    for t in txs {
+        if t.local_date <= last_stmt_end {
+            balance_at_last_stmt += t.signed_delta_cents;
+        } else {
+            if t.signed_delta_cents > 0 {
+                repaid_after_stmt += t.signed_delta_cents;
+            }
+            if t.local_date >= open_start && t.local_date <= open_end {
+                open_cycle_delta += t.signed_delta_cents;
+            }
+        }
+    }
+
+    let total_debt = (-current_balance_cents).max(0);
+    let stmt_due = (-balance_at_last_stmt).max(0);
+    let remaining_due = (stmt_due - repaid_after_stmt).max(0).min(total_debt);
+
+    status.current_cycle_expense_cents = (-open_cycle_delta).max(0);
+    status.remaining_due_cents = remaining_due;
+    status.show_quick_repay = remaining_due > 0;
+
+    if let Some(repay_d) = repayment_day.filter(|d| (1..=31).contains(d)).map(|d| d as u32) {
+        let next_repay = repayment_date_for_statement(open_end, stmt_d, repay_d);
+        let active_due = repayment_date_for_statement(last_stmt_end, stmt_d, repay_d);
+        status.next_repayment_mmdd = Some(format_mmdd(next_repay));
+        status.active_due_mmdd = Some(format_mmdd(active_due));
+        let days_left = (active_due - today).num_days();
+        status.days_until_repayment = Some(days_left);
+        if remaining_due > 0
+            && let Some(rem_days) = repayment_reminder_days
+            && rem_days >= 0
+            && days_left <= rem_days
+        {
+            status.is_reminder_due = true;
+        }
+    }
+
+    status
+}
+
 pub async fn list_accounts(
     pool: &SqlitePool,
     user: &UserInfo,
@@ -57,6 +235,12 @@ pub async fn list_accounts(
             a.currency,
             a.initial_balance_cents,
             a.credit_limit_cents,
+            a.statement_day,
+            a.repayment_day,
+            a.repayment_reminder_days,
+            a.repayment_reminder_time,
+            a.annual_fee_cents,
+            a.annual_fee_waiver_tx_count,
             a.is_archived,
             COALESCE((
                 SELECT SUM(
@@ -93,11 +277,90 @@ pub async fn list_accounts(
     .await
     .map_err(|e| format!("查询账户失败: {}", e))?;
 
+    let tz = parse_user_tz(&user.timezone);
+    let today_local = Utc::now().with_timezone(&tz).date_naive();
+
+    // Preload confirmed transactions for credit cards in this ledger to compute billing & annual-fee status
+    let credit_ids: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.get::<String, _>("account_type") == "credit_card")
+        .map(|r| r.get::<i64, _>("id"))
+        .collect();
+    let mut card_txs_map: HashMap<i64, Vec<CardTxLite>> = HashMap::new();
+    if !credit_ids.is_empty() {
+        let tx_rows = sqlx::query(
+            r#"
+            SELECT account_id, to_account_id, tx_type, amount_cents, occurred_at
+            FROM transactions
+            WHERE ledger_id = ? AND status = 'confirmed'
+            "#,
+        )
+        .bind(ledger_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("查询信用卡账单流水失败: {}", e))?;
+
+        let credit_set: std::collections::HashSet<i64> = credit_ids.into_iter().collect();
+        for tr in tx_rows {
+            let acc_id: Option<i64> = tr.get("account_id");
+            let to_acc_id: Option<i64> = tr.get("to_account_id");
+            let touches_from = acc_id.is_some_and(|id| credit_set.contains(&id));
+            let touches_to = to_acc_id.is_some_and(|id| credit_set.contains(&id));
+            if !touches_from && !touches_to {
+                continue;
+            }
+            let tx_type: String = tr.get("tx_type");
+            let amount: i64 = tr.get("amount_cents");
+            let occurred_at: String = tr.get("occurred_at");
+            let (_, date_str) = utc_rfc3339_to_local_parts(&occurred_at, &user.timezone);
+            let Ok(local_date) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") else {
+                continue;
+            };
+
+            if let Some(aid) = acc_id
+                && credit_set.contains(&aid)
+            {
+                let delta = match tx_type.as_str() {
+                    "expense" | "transfer" => -amount,
+                    "income" | "refund" => amount,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    card_txs_map.entry(aid).or_default().push(CardTxLite {
+                        local_date,
+                        signed_delta_cents: delta,
+                        is_expense: tx_type == "expense",
+                    });
+                }
+            }
+            if tx_type == "transfer"
+                && let Some(tid) = to_acc_id
+                && credit_set.contains(&tid)
+            {
+                card_txs_map.entry(tid).or_default().push(CardTxLite {
+                    local_date,
+                    signed_delta_cents: amount,
+                    is_expense: false,
+                });
+            }
+        }
+    }
+
     Ok(rows
         .into_iter()
         .map(|r| {
+            let id: i64 = r.get("id");
+            let account_type: String = r.get("account_type");
             let initial: i64 = r.get("initial_balance_cents");
             let delta: i64 = r.get("delta_cents");
+            let current_balance_cents = initial + delta;
+            let statement_day: Option<i64> = r.get("statement_day");
+            let repayment_day: Option<i64> = r.get("repayment_day");
+            let repayment_reminder_days: Option<i64> = r.get("repayment_reminder_days");
+            let repayment_reminder_time: Option<String> = r.get("repayment_reminder_time");
+            let annual_fee_cents: Option<i64> = r.get("annual_fee_cents");
+            let annual_fee_waiver_tx_count: Option<i64> = r.get("annual_fee_waiver_tx_count");
+
             let card_enc: Option<String> = r.get("card_number_encrypted");
             let has_card_number = card_enc
                 .as_deref()
@@ -108,19 +371,44 @@ pub async fn list_accounts(
                 .filter(|s| !s.trim().is_empty())
                 .and_then(|enc| decrypt_string(enc).ok())
                 .map(|digits| mask_card_number(&digits));
+
+            let credit_status = if account_type == "credit_card" {
+                let empty = Vec::new();
+                let txs = card_txs_map.get(&id).unwrap_or(&empty);
+                Some(compute_credit_card_status(
+                    today_local,
+                    initial,
+                    current_balance_cents,
+                    statement_day,
+                    repayment_day,
+                    repayment_reminder_days,
+                    annual_fee_waiver_tx_count,
+                    txs,
+                ))
+            } else {
+                None
+            };
+
             AccountDto {
-                id: r.get("id"),
+                id,
                 ledger_id: r.get("ledger_id"),
                 name: r.get("name"),
-                account_type: r.get("account_type"),
+                account_type,
                 last4: r.get("last4"),
                 alias: r.get("alias"),
                 card_number_masked,
                 has_card_number,
                 currency: r.get("currency"),
                 initial_balance_cents: initial,
-                current_balance_cents: initial + delta,
+                current_balance_cents,
                 credit_limit_cents: r.get("credit_limit_cents"),
+                statement_day,
+                repayment_day,
+                repayment_reminder_days,
+                repayment_reminder_time,
+                annual_fee_cents,
+                annual_fee_waiver_tx_count,
+                credit_status,
                 tx_count: r.get("tx_count"),
                 is_archived: r.get::<i64, _>("is_archived") != 0,
             }
@@ -193,15 +481,53 @@ pub async fn create_account(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
     };
+    let is_credit = input.account_type == "credit_card";
+    let statement_day = if is_credit {
+        validate_day_opt(input.statement_day, "账单日")?
+    } else {
+        None
+    };
+    let repayment_day = if is_credit {
+        validate_day_opt(input.repayment_day, "还款日")?
+    } else {
+        None
+    };
+    let repayment_reminder_days = if is_credit {
+        match input.repayment_reminder_days {
+            None => None,
+            Some(d) if (0..=30).contains(&d) => Some(d),
+            Some(_) => return Err("还款提醒提前天数应为 0 至 30 天".to_string()),
+        }
+    } else {
+        None
+    };
+    let repayment_reminder_time = if is_credit && repayment_reminder_days.is_some() {
+        validate_reminder_time(input.repayment_reminder_time)?
+    } else {
+        None
+    };
+    let annual_fee_cents = if is_credit {
+        input.annual_fee_cents.filter(|&v| v > 0)
+    } else {
+        None
+    };
+    let annual_fee_waiver_tx_count = if is_credit {
+        input.annual_fee_waiver_tx_count.filter(|&v| v > 0)
+    } else {
+        None
+    };
     let now = Utc::now().to_rfc3339();
 
     let res = sqlx::query(
         r#"
         INSERT INTO accounts (
             ledger_id, owner_user_id, name, account_type, last4, alias, card_number_encrypted,
-            currency, initial_balance_cents, credit_limit_cents, created_at, updated_at
+            currency, initial_balance_cents, credit_limit_cents,
+            statement_day, repayment_day, repayment_reminder_days, repayment_reminder_time,
+            annual_fee_cents, annual_fee_waiver_tx_count,
+            created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(input.ledger_id)
@@ -213,6 +539,12 @@ pub async fn create_account(
     .bind(card_number_encrypted)
     .bind(input.initial_balance_cents)
     .bind(input.credit_limit_cents)
+    .bind(statement_day)
+    .bind(repayment_day)
+    .bind(repayment_reminder_days)
+    .bind(repayment_reminder_time)
+    .bind(annual_fee_cents)
+    .bind(annual_fee_waiver_tx_count)
     .bind(&now)
     .bind(&now)
     .execute(pool)
@@ -238,6 +570,41 @@ pub async fn update_account(
         .filter(|s| !s.is_empty());
 
     let is_card = is_card_account_type(&input.account_type);
+    let is_credit = input.account_type == "credit_card";
+    let statement_day = if is_credit {
+        validate_day_opt(input.statement_day, "账单日")?
+    } else {
+        None
+    };
+    let repayment_day = if is_credit {
+        validate_day_opt(input.repayment_day, "还款日")?
+    } else {
+        None
+    };
+    let repayment_reminder_days = if is_credit {
+        match input.repayment_reminder_days {
+            None => None,
+            Some(d) if (0..=30).contains(&d) => Some(d),
+            Some(_) => return Err("还款提醒提前天数应为 0 至 30 天".to_string()),
+        }
+    } else {
+        None
+    };
+    let repayment_reminder_time = if is_credit && repayment_reminder_days.is_some() {
+        validate_reminder_time(input.repayment_reminder_time)?
+    } else {
+        None
+    };
+    let annual_fee_cents = if is_credit {
+        input.annual_fee_cents.filter(|&v| v > 0)
+    } else {
+        None
+    };
+    let annual_fee_waiver_tx_count = if is_credit {
+        input.annual_fee_waiver_tx_count.filter(|&v| v > 0)
+    } else {
+        None
+    };
     let now = Utc::now().to_rfc3339();
 
     if !is_card || input.update_card_number {
@@ -268,7 +635,10 @@ pub async fn update_account(
             r#"
             UPDATE accounts
             SET name = ?, account_type = ?, last4 = ?, alias = ?, card_number_encrypted = ?,
-                initial_balance_cents = ?, credit_limit_cents = ?, updated_at = ?
+                initial_balance_cents = ?, credit_limit_cents = ?,
+                statement_day = ?, repayment_day = ?, repayment_reminder_days = ?, repayment_reminder_time = ?,
+                annual_fee_cents = ?, annual_fee_waiver_tx_count = ?,
+                updated_at = ?
             WHERE id = ? AND ledger_id = ?
             "#,
         )
@@ -279,6 +649,12 @@ pub async fn update_account(
         .bind(card_number_encrypted)
         .bind(input.initial_balance_cents)
         .bind(input.credit_limit_cents)
+        .bind(statement_day)
+        .bind(repayment_day)
+        .bind(repayment_reminder_days)
+        .bind(repayment_reminder_time)
+        .bind(annual_fee_cents)
+        .bind(annual_fee_waiver_tx_count)
         .bind(now)
         .bind(input.id)
         .bind(input.ledger_id)
@@ -295,7 +671,10 @@ pub async fn update_account(
             r#"
             UPDATE accounts
             SET name = ?, account_type = ?, last4 = ?, alias = ?,
-                initial_balance_cents = ?, credit_limit_cents = ?, updated_at = ?
+                initial_balance_cents = ?, credit_limit_cents = ?,
+                statement_day = ?, repayment_day = ?, repayment_reminder_days = ?, repayment_reminder_time = ?,
+                annual_fee_cents = ?, annual_fee_waiver_tx_count = ?,
+                updated_at = ?
             WHERE id = ? AND ledger_id = ?
             "#,
         )
@@ -305,6 +684,12 @@ pub async fn update_account(
         .bind(alias)
         .bind(input.initial_balance_cents)
         .bind(input.credit_limit_cents)
+        .bind(statement_day)
+        .bind(repayment_day)
+        .bind(repayment_reminder_days)
+        .bind(repayment_reminder_time)
+        .bind(annual_fee_cents)
+        .bind(annual_fee_waiver_tx_count)
         .bind(now)
         .bind(input.id)
         .bind(input.ledger_id)
@@ -1283,11 +1668,29 @@ pub async fn get_account_detail(
         }
         running += delta;
 
+        let (billing_cycle_key, billing_cycle_label) = if account.account_type == "credit_card"
+            && let Some(stmt_d) = account
+                .statement_day
+                .filter(|d| (1..=31).contains(d))
+                .map(|d| d as u32)
+            && let Ok(local_date) = NaiveDate::parse_from_str(&tx.occurred_date, "%Y-%m-%d")
+        {
+            let (cs, ce) = billing_cycle_for_date(local_date, stmt_d);
+            (
+                Some(ce.format("%Y-%m-%d").to_string()),
+                Some(format_cycle_label(cs, ce)),
+            )
+        } else {
+            (None, None)
+        };
+
         entries.push(AccountTxEntryDto {
             tx,
             signed_delta_cents: delta,
             balance_after_cents: running,
             year_month,
+            billing_cycle_key,
+            billing_cycle_label,
         });
     }
 
@@ -1299,4 +1702,52 @@ pub async fn get_account_detail(
         total_outflow_cents,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_credit_card_billing_cycle_and_due_math() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let (cs, ce) = billing_cycle_for_date(today, 16);
+        assert_eq!(cs, NaiveDate::from_ymd_opt(2026, 11, 17).unwrap());
+        assert_eq!(ce, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+        assert_eq!(format_cycle_label(cs, ce), "11.17 - 12.16");
+
+        let next_repay = repayment_date_for_statement(ce, 16, 4);
+        assert_eq!(next_repay, NaiveDate::from_ymd_opt(2027, 1, 4).unwrap());
+
+        let txs = vec![
+            CardTxLite {
+                local_date: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+                signed_delta_cents: -344503,
+                is_expense: true,
+            },
+            CardTxLite {
+                local_date: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+                signed_delta_cents: -171579,
+                is_expense: true,
+            },
+        ];
+        let st = compute_credit_card_status(
+            today,
+            0,
+            -516082,
+            Some(16),
+            Some(4),
+            Some(3),
+            Some(2),
+            &txs,
+        );
+        assert_eq!(st.next_statement_mmdd.as_deref(), Some("12-16"));
+        assert_eq!(st.next_repayment_mmdd.as_deref(), Some("01-04"));
+        assert_eq!(st.remaining_due_cents, 344503);
+        assert_eq!(st.current_cycle_expense_cents, 171579);
+        assert!(st.show_quick_repay);
+        assert!(st.is_reminder_due);
+        assert_eq!(st.ytd_expense_tx_count, 2);
+        assert!(st.is_annual_fee_waived);
+    }
 }
