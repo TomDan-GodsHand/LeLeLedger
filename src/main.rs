@@ -39,9 +39,10 @@ fn main() {
 
             let dioxus_router = dioxus::server::router(ui::App);
             let pwa_icon_bytes: &'static [u8] = include_bytes!("../assets/favicon.png");
+            let pwa_icon_192_bytes: &'static [u8] = include_bytes!("../assets/pwa-icon-192.png");
             let pwa_sw_js: &'static str = r#"
-const CACHE_NAME = 'leleledger-static-v2';
-const STATIC_PREFIXES = ['/assets/', '/pwa-icon.png', '/manifest.webmanifest'];
+const CACHE_NAME = 'leleledger-static-v3';
+const STATIC_PREFIXES = ['/assets/', '/pwa-icon.png', '/pwa-icon-192.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -151,6 +152,7 @@ self.addEventListener('notificationclick', (event) => {
                     "/manifest.webmanifest",
                     dioxus::server::axum::routing::get(|| async {
                         let manifest = serde_json::json!({
+                            "id": "/",
                             "name": "LeLeLedger 乐乐记账",
                             "short_name": "乐乐记账",
                             "description": "自托管个人与家庭自动记账应用",
@@ -162,7 +164,7 @@ self.addEventListener('notificationclick', (event) => {
                             "background_color": "#F8FAFC",
                             "icons": [
                                 {
-                                    "src": "/pwa-icon.png",
+                                    "src": "/pwa-icon-192.png",
                                     "sizes": "192x192",
                                     "type": "image/png",
                                     "purpose": "any"
@@ -171,7 +173,13 @@ self.addEventListener('notificationclick', (event) => {
                                     "src": "/pwa-icon.png",
                                     "sizes": "512x512",
                                     "type": "image/png",
-                                    "purpose": "any maskable"
+                                    "purpose": "any"
+                                },
+                                {
+                                    "src": "/pwa-icon.png",
+                                    "sizes": "512x512",
+                                    "type": "image/png",
+                                    "purpose": "maskable"
                                 }
                             ]
                         });
@@ -181,6 +189,18 @@ self.addEventListener('notificationclick', (event) => {
                                 (http::header::CACHE_CONTROL, "public, max-age=3600"),
                             ],
                             manifest.to_string(),
+                        )
+                    }),
+                )
+                .route(
+                    "/pwa-icon-192.png",
+                    dioxus::server::axum::routing::get(move || async move {
+                        (
+                            [
+                                (http::header::CONTENT_TYPE, "image/png"),
+                                (http::header::CACHE_CONTROL, "public, max-age=86400"),
+                            ],
+                            pwa_icon_192_bytes,
                         )
                     }),
                 )
