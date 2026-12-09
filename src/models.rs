@@ -141,18 +141,31 @@ pub struct UpdateAccountInput {
 pub struct CategoryDto {
     pub id: i64,
     pub ledger_id: i64,
+    pub parent_id: Option<i64>,
     pub name: String,
     pub kind: String,
     pub icon: String,
     pub color: String,
     pub sort_order: i64,
+    pub is_favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CreateCategoryInput {
     pub ledger_id: i64,
+    pub parent_id: Option<i64>,
     pub name: String,
     pub kind: String,
+    pub icon: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpdateCategoryInput {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
     pub icon: String,
     pub color: String,
 }

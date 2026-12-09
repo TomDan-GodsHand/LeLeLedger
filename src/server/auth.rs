@@ -269,38 +269,147 @@ pub async fn seed_default_ledger_for_user(pool: &SqlitePool, user_id: i64) -> Re
         .map_err(|e| format!("初始化默认账户失败: {}", e))?;
     }
 
-    // Default starter categories (Lucide icon keys)
-    let default_categories = [
-        ("餐饮", "expense", "utensils", "#E11D48", 1),
-        ("饮料", "expense", "coffee", "#F59E0B", 2),
-        ("交通", "expense", "car", "#2563EB", 3),
-        ("购物", "expense", "shopping-bag", "#9333EA", 4),
-        ("日用", "expense", "package", "#0D9488", 5),
-        ("居住", "expense", "home", "#EA580C", 6),
-        ("话费", "expense", "smartphone", "#0284C7", 7),
-        ("娱乐", "expense", "gamepad", "#EC4899", 8),
-        ("医疗", "expense", "heart-pulse", "#EF4444", 9),
-        ("攒钱", "expense", "piggy-bank", "#10B981", 10),
-        ("其他支出", "expense", "bookmark", "#64748B", 11),
-        ("工资", "income", "briefcase", "#10B981", 1),
-        ("奖金", "income", "gift", "#059669", 2),
-        ("理财利息", "income", "trending-up", "#2563EB", 3),
-        ("其他收入", "income", "bookmark", "#64748B", 4),
+    // Default starter categories (two-level: 大类 -> 小类)
+    let default_tree: &[(&str, &str, &str, &str, &[(&str, &str)])] = &[
+        (
+            "餐饮",
+            "expense",
+            "utensils",
+            "#E11D48",
+            &[
+                ("早餐", "utensils"),
+                ("午餐", "utensils"),
+                ("晚餐", "utensils"),
+                ("饮料", "coffee"),
+                ("水果", "utensils"),
+                ("买菜原料", "shopping-bag"),
+                ("零食", "coffee"),
+            ],
+        ),
+        (
+            "交通",
+            "expense",
+            "car",
+            "#2563EB",
+            &[
+                ("加油", "car"),
+                ("公交地铁", "car"),
+                ("打车", "car"),
+                ("停车高速", "car"),
+            ],
+        ),
+        (
+            "购物",
+            "expense",
+            "shopping-bag",
+            "#9333EA",
+            &[
+                ("日用百货", "package"),
+                ("服饰鞋包", "shopping-bag"),
+                ("数码电器", "smartphone"),
+            ],
+        ),
+        (
+            "居家",
+            "expense",
+            "home",
+            "#EA580C",
+            &[
+                ("水电燃气", "home"),
+                ("房租物业", "home"),
+                ("话费宽带", "smartphone"),
+            ],
+        ),
+        (
+            "娱乐",
+            "expense",
+            "gamepad",
+            "#EC4899",
+            &[("影视会员", "gamepad"), ("休闲玩乐", "gamepad")],
+        ),
+        (
+            "医疗",
+            "expense",
+            "heart-pulse",
+            "#EF4444",
+            &[("看病买药", "heart-pulse"), ("体检保健", "heart-pulse")],
+        ),
+        (
+            "教育",
+            "expense",
+            "bookmark",
+            "#0284C7",
+            &[("书籍课程", "bookmark")],
+        ),
+        (
+            "人情",
+            "expense",
+            "gift",
+            "#F59E0B",
+            &[("礼金红包", "gift"), ("请客送礼", "gift")],
+        ),
+        (
+            "其他",
+            "expense",
+            "bookmark",
+            "#64748B",
+            &[("其他支出", "bookmark")],
+        ),
+        (
+            "工资薪酬",
+            "income",
+            "briefcase",
+            "#10B981",
+            &[("工资", "briefcase"), ("奖金", "gift"), ("报销补贴", "wallet")],
+        ),
+        (
+            "理财副业",
+            "income",
+            "trending-up",
+            "#0D9488",
+            &[("理财收益", "trending-up"), ("兼职副业", "wallet")],
+        ),
+        (
+            "其他收入",
+            "income",
+            "bookmark",
+            "#64748B",
+            &[("漏记款", "bookmark"), ("其他收入", "bookmark")],
+        ),
     ];
-    for (name, kind, icon, color, sort_order) in default_categories {
-        sqlx::query(
-            "INSERT INTO categories (ledger_id, name, kind, icon, color, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+
+    for (p_idx, &(pname, kind, picon, pcolor, children)) in default_tree.iter().enumerate() {
+        let p_res = sqlx::query(
+            "INSERT INTO categories (ledger_id, parent_id, name, kind, icon, color, sort_order, is_favorite, created_at) VALUES (?, NULL, ?, ?, ?, ?, ?, 0, ?)",
         )
         .bind(ledger_id)
-        .bind(name)
+        .bind(pname)
         .bind(kind)
-        .bind(icon)
-        .bind(color)
-        .bind(sort_order)
+        .bind(picon)
+        .bind(pcolor)
+        .bind((p_idx + 1) as i64)
         .bind(&now)
         .execute(pool)
         .await
-        .map_err(|e| format!("初始化默认分类失败: {}", e))?;
+        .map_err(|e| format!("初始化默认大类失败: {}", e))?;
+        let parent_id = p_res.last_insert_rowid();
+
+        for (c_idx, &(cname, cicon)) in children.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO categories (ledger_id, parent_id, name, kind, icon, color, sort_order, is_favorite, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            )
+            .bind(ledger_id)
+            .bind(parent_id)
+            .bind(cname)
+            .bind(kind)
+            .bind(cicon)
+            .bind(pcolor)
+            .bind((c_idx + 1) as i64)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("初始化默认小类失败: {}", e))?;
+        }
     }
 
     Ok(ledger_id)

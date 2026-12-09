@@ -117,7 +117,16 @@ pub fn App() -> Element {
             class: "app-shell",
             if !auth_checked() {
                 div { class: "auth-wrap",
-                    div { class: "empty-state", "正在加载 LeLeLedger..." }
+                    div {
+                        class: "splash-loading",
+                        role: "status",
+                        "aria-label": "正在加载 LeLeLedger",
+                        img {
+                            class: "splash-logo",
+                            src: LOGO,
+                            alt: "LeLeLedger",
+                        }
+                    }
                 }
             } else if let Some(user) = current_user() {
                 MainWorkspace {

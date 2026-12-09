@@ -2,10 +2,10 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    format_cents, parse_yuan_to_cents, AccountDto, CategoryDto, SaveTransactionInput, TagDto,
-    TransactionDto,
+    format_cents, parse_yuan_to_cents, AccountDto, CategoryDto, CreateCategoryInput,
+    SaveTransactionInput, TagDto, TransactionDto,
 };
-use crate::ui::icons::{normalize_icon_key, Icon};
+use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttrModal {
@@ -79,7 +79,9 @@ pub fn TransactionEditorView(
         .or_else(|| {
             categories
                 .iter()
-                .find(|c| c.kind == "expense")
+                .find(|c| c.kind == "expense" && c.is_favorite)
+                .or_else(|| categories.iter().find(|c| c.kind == "expense" && c.parent_id.is_some()))
+                .or_else(|| categories.iter().find(|c| c.kind == "expense"))
                 .map(|c| c.id)
         });
     let init_dt = editing
@@ -115,26 +117,86 @@ pub fn TransactionEditorView(
 
     let mut show_keypad = use_signal(move || !is_edit);
     let mut active_modal = use_signal(|| AttrModal::None);
+    let mut show_cat_picker = use_signal(|| false);
+    let mut picker_parent_id = use_signal(|| Option::<i64>::None);
+    let mut picker_show_search = use_signal(|| false);
+    let mut picker_search = use_signal(String::new);
+    let mut picker_show_create = use_signal(|| false);
+    let mut new_cat_is_parent = use_signal(|| false);
+    let mut new_cat_name = use_signal(String::new);
+    let mut new_cat_icon = use_signal(|| String::from("utensils"));
+    let mut new_cat_saving = use_signal(|| false);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut saving = use_signal(|| false);
 
+    let need_kind = if tx_type() == "income" {
+        "income"
+    } else {
+        "expense"
+    };
     let filtered_cats: Vec<CategoryDto> = categories
         .iter()
-        .filter(|c| {
-            let need = if tx_type() == "income" {
-                "income"
-            } else {
-                "expense"
-            };
-            c.kind == need
-        })
+        .filter(|c| c.kind == need_kind)
         .cloned()
         .collect();
+    let parent_cats: Vec<CategoryDto> = filtered_cats
+        .iter()
+        .filter(|c| c.parent_id.is_none())
+        .cloned()
+        .collect();
+    let quick_pills: Vec<CategoryDto> = {
+        let favs: Vec<CategoryDto> = filtered_cats
+            .iter()
+            .filter(|c| c.is_favorite)
+            .cloned()
+            .collect();
+        if !favs.is_empty() {
+            favs.into_iter().take(7).collect()
+        } else {
+            let leaves: Vec<CategoryDto> = filtered_cats
+                .iter()
+                .filter(|c| c.parent_id.is_some())
+                .cloned()
+                .collect();
+            if !leaves.is_empty() {
+                leaves.into_iter().take(7).collect()
+            } else {
+                filtered_cats.iter().take(7).cloned().collect()
+            }
+        }
+    };
 
     let current_cat = categories
         .iter()
         .find(|c| Some(c.id) == category_id())
         .cloned();
+    let eff_picker_parent_id = picker_parent_id()
+        .filter(|pid| parent_cats.iter().any(|p| p.id == *pid))
+        .or_else(|| {
+            current_cat
+                .as_ref()
+                .and_then(|c| c.parent_id.or(Some(c.id)))
+                .filter(|pid| parent_cats.iter().any(|p| p.id == *pid))
+        })
+        .or_else(|| parent_cats.first().map(|p| p.id));
+    let eff_picker_parent = eff_picker_parent_id
+        .and_then(|pid| parent_cats.iter().find(|p| p.id == pid).cloned());
+    let picker_kw = picker_search().trim().to_lowercase();
+    let picker_right_cats: Vec<CategoryDto> = if !picker_kw.is_empty() {
+        filtered_cats
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains(&picker_kw))
+            .cloned()
+            .collect()
+    } else if let Some(pid) = eff_picker_parent_id {
+        filtered_cats
+            .iter()
+            .filter(|c| c.parent_id == Some(pid))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let amount_color_class = match tx_type().as_str() {
         "expense" => "editor-amount-display amt-expense",
@@ -296,7 +358,17 @@ pub fn TransactionEditorView(
                     div {
                         class: "editor-amount-bar",
                         onclick: move |_| show_keypad.set(true),
-                        div { class: "editor-cat-badge",
+                        div {
+                            class: "editor-cat-badge",
+                            style: if tx_type() != "transfer" { "cursor:pointer;" } else { "" },
+                            onclick: move |ev| {
+                                if tx_type() != "transfer" {
+                                    ev.stop_propagation();
+                                    show_keypad.set(false);
+                                    picker_show_create.set(false);
+                                    show_cat_picker.set(true);
+                                }
+                            },
                             if tx_type() == "transfer" {
                                 div { class: "tx-icon", style: "width:34px;height:34px;color:var(--transfer);",
                                     Icon { name: "arrow-left-right", size: 17 }
@@ -307,11 +379,13 @@ pub fn TransactionEditorView(
                                     Icon { name: normalize_icon_key(&c.icon), size: 17 }
                                 }
                                 span { "{c.name}" }
+                                Icon { name: "chevron-right", size: 15 }
                             } else {
                                 div { class: "tx-icon", style: "width:34px;height:34px;color:var(--primary);",
                                     Icon { name: "bookmark", size: 17 }
                                 }
-                                span { "未分类" }
+                                span { "选择分类" }
+                                Icon { name: "chevron-right", size: 15 }
                             }
                         }
                         div { class: "{amount_color_class}",
@@ -319,10 +393,10 @@ pub fn TransactionEditorView(
                         }
                     }
 
-                    // Quick Category Pill Grid
+                    // Quick Category Pill Grid + All Categories / Quick Create buttons
                     if tx_type() != "transfer" {
                         div { class: "cat-pill-grid",
-                            for cat in filtered_cats {
+                            for cat in quick_pills {
                                 {
                                     let cid = cat.id;
                                     let selected = category_id() == Some(cid);
@@ -336,6 +410,30 @@ pub fn TransactionEditorView(
                                         }
                                     }
                                 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "cat-pill",
+                                style: "color:var(--primary);border-color:var(--primary-soft);",
+                                onclick: move |_| {
+                                    show_keypad.set(false);
+                                    picker_show_create.set(false);
+                                    show_cat_picker.set(true);
+                                },
+                                "全部类别 ›"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "cat-pill",
+                                style: "color:var(--primary);border-style:dashed;",
+                                onclick: move |_| {
+                                    show_keypad.set(false);
+                                    new_cat_name.set(String::new());
+                                    new_cat_is_parent.set(false);
+                                    picker_show_create.set(true);
+                                    show_cat_picker.set(true);
+                                },
+                                "+ 新建"
                             }
                         }
                     }
@@ -708,6 +806,245 @@ pub fn TransactionEditorView(
                         }
                     }
                 },
+            }
+
+            // Two-Pane Category Picker Drawer (aligned with screenshot 2)
+            if show_cat_picker() {
+                div {
+                    class: "sheet-backdrop",
+                    onclick: move |_| show_cat_picker.set(false),
+                    div {
+                        class: "sheet-panel",
+                        style: "padding:0;overflow:hidden;max-height:78vh;display:flex;flex-direction:column;",
+                        onclick: move |ev| ev.stop_propagation(),
+                        // Picker Top Bar
+                        div { style: "display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--border);",
+                            div { style: "display:flex;align-items:center;gap:8px;",
+                                button {
+                                    r#type: "button",
+                                    class: "icon-btn",
+                                    onclick: move |_| show_cat_picker.set(false),
+                                    Icon { name: "arrow-left", size: 18 }
+                                }
+                                span { style: "font-size:15px;font-weight:700;",
+                                    if need_kind == "income" { "收入" } else { "支出" }
+                                }
+                            }
+                            div { style: "display:flex;align-items:center;gap:6px;",
+                                button {
+                                    r#type: "button",
+                                    class: if picker_show_search() { "attr-pill active" } else { "icon-btn" },
+                                    title: "搜索类别",
+                                    onclick: move |_| {
+                                        let next = !picker_show_search();
+                                        picker_show_search.set(next);
+                                        if !next {
+                                            picker_search.set(String::new());
+                                        }
+                                    },
+                                    "搜索"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if picker_show_create() { "attr-pill active" } else { "attr-pill" },
+                                    title: "新建类别",
+                                    onclick: move |_| {
+                                        new_cat_name.set(String::new());
+                                        picker_show_create.set(!picker_show_create());
+                                    },
+                                    Icon { name: "plus", size: 14 }
+                                    "新建"
+                                }
+                            }
+                        }
+
+                        if picker_show_search() {
+                            div { style: "padding:8px 14px;border-bottom:1px solid var(--border);",
+                                input {
+                                    class: "input",
+                                    style: "padding:7px 10px;font-size:13px;",
+                                    placeholder: "搜索大类或小类...",
+                                    value: "{picker_search}",
+                                    oninput: move |e| picker_search.set(e.value()),
+                                }
+                            }
+                        }
+
+                        if picker_show_create() {
+                            div { style: "padding:12px 14px;background:var(--surface-muted);border-bottom:1px solid var(--border);",
+                                div { style: "display:flex;gap:6px;margin-bottom:8px;",
+                                    button {
+                                        r#type: "button",
+                                        class: if !new_cat_is_parent() { "attr-pill active" } else { "attr-pill" },
+                                        disabled: eff_picker_parent.is_none(),
+                                        onclick: move |_| new_cat_is_parent.set(false),
+                                        if let Some(ref p) = eff_picker_parent {
+                                            "在「{p.name}」下新建小类"
+                                        } else {
+                                            "新建小类"
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if new_cat_is_parent() { "attr-pill active" } else { "attr-pill" },
+                                        onclick: move |_| new_cat_is_parent.set(true),
+                                        "新建大类"
+                                    }
+                                }
+                                div { style: "display:flex;gap:8px;margin-bottom:8px;",
+                                    input {
+                                        class: "input",
+                                        style: "flex:1;padding:7px 10px;font-size:13px;",
+                                        placeholder: if new_cat_is_parent() { "输入新大类名称" } else { "输入新小类名称" },
+                                        value: "{new_cat_name}",
+                                        oninput: move |e| new_cat_name.set(e.value()),
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn-primary",
+                                        style: "padding:7px 14px;font-size:13px;flex-shrink:0;",
+                                        disabled: new_cat_saving(),
+                                        onclick: move |_| {
+                                            let n = new_cat_name();
+                                            if n.trim().is_empty() || new_cat_saving() {
+                                                return;
+                                            }
+                                            new_cat_saving.set(true);
+                                            let is_par = new_cat_is_parent();
+                                            let pid = if is_par { None } else { eff_picker_parent_id };
+                                            let k = need_kind.to_string();
+                                            let ic = new_cat_icon();
+                                            spawn(async move {
+                                                let res = api::create_category(CreateCategoryInput {
+                                                    ledger_id,
+                                                    parent_id: pid,
+                                                    name: n,
+                                                    kind: k,
+                                                    icon: ic,
+                                                    color: String::new(),
+                                                })
+                                                .await;
+                                                new_cat_saving.set(false);
+                                                match res {
+                                                    Ok(new_id) => {
+                                                        new_cat_name.set(String::new());
+                                                        picker_show_create.set(false);
+                                                        on_tags_updated.call(());
+                                                        if is_par {
+                                                            picker_parent_id.set(Some(new_id));
+                                                        } else {
+                                                            category_id.set(Some(new_id));
+                                                            show_cat_picker.set(false);
+                                                        }
+                                                    }
+                                                    Err(e) => err_msg.set(Some(e.to_string())),
+                                                }
+                                            });
+                                        },
+                                        if new_cat_saving() { "创建中..." } else { "创建并选中" }
+                                    }
+                                }
+                                div { style: "display:flex;flex-wrap:wrap;gap:5px;",
+                                    for &(icon_key, label) in CATEGORY_ICON_OPTIONS {
+                                        button {
+                                            r#type: "button",
+                                            key: "pic-ic-{icon_key}",
+                                            title: "{label}",
+                                            class: if new_cat_icon() == icon_key { "attr-pill active" } else { "attr-pill" },
+                                            style: "padding:4px 7px;",
+                                            onclick: move |_| new_cat_icon.set(icon_key.to_string()),
+                                            Icon { name: icon_key, size: 13 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Two-pane body
+                        div { style: "display:flex;flex:1;min-height:320px;overflow:hidden;",
+                            // Left Pane: 大类
+                            div { style: "width:104px;flex-shrink:0;background:var(--surface-muted);overflow-y:auto;border-right:1px solid var(--border);",
+                                for p in &parent_cats {
+                                    {
+                                        let pid = p.id;
+                                        let is_sel = eff_picker_parent_id == Some(pid);
+                                        rsx! {
+                                            div {
+                                                key: "epar-{pid}",
+                                                style: if is_sel {
+                                                    "padding:13px 10px;font-size:14px;font-weight:600;color:var(--primary);background:var(--surface);border-left:3px solid var(--primary);cursor:pointer;"
+                                                } else {
+                                                    "padding:13px 10px;font-size:14px;color:var(--text);border-left:3px solid transparent;cursor:pointer;"
+                                                },
+                                                onclick: move |_| picker_parent_id.set(Some(pid)),
+                                                "{p.name}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right Pane: 小类
+                            div { style: "flex:1;overflow-y:auto;background:var(--surface);",
+                                if picker_right_cats.is_empty() {
+                                    if let Some(ref p) = eff_picker_parent {
+                                        {
+                                            let pid = p.id;
+                                            let picon = normalize_icon_key(&p.icon);
+                                            rsx! {
+                                                div {
+                                                    style: "display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border);cursor:pointer;",
+                                                    onclick: move |_| {
+                                                        category_id.set(Some(pid));
+                                                        show_cat_picker.set(false);
+                                                    },
+                                                    div { style: "width:34px;height:34px;border-radius:999px;background:var(--surface-muted);display:flex;align-items:center;justify-content:center;",
+                                                        Icon { name: picon, size: 17, color: p.color.clone() }
+                                                    }
+                                                    span { style: "font-size:14px;font-weight:500;", "直接使用「{p.name}」" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    div { style: "padding:24px 14px;text-align:center;font-size:12px;color:var(--text-muted);",
+                                        "暂无小类，可点击右上角「+ 新建」快速添加"
+                                    }
+                                } else {
+                                    for c in &picker_right_cats {
+                                        {
+                                            let cid = c.id;
+                                            let is_sel = category_id() == Some(cid);
+                                            let cicon = normalize_icon_key(&c.icon);
+                                            rsx! {
+                                                div {
+                                                    key: "echi-{cid}",
+                                                    style: if is_sel {
+                                                        "display:flex;align-items:center;justify-content:space-between;padding:11px 14px;border-bottom:1px solid var(--border);cursor:pointer;background:var(--primary-soft);"
+                                                    } else {
+                                                        "display:flex;align-items:center;justify-content:space-between;padding:11px 14px;border-bottom:1px solid var(--border);cursor:pointer;"
+                                                    },
+                                                    onclick: move |_| {
+                                                        category_id.set(Some(cid));
+                                                        show_cat_picker.set(false);
+                                                    },
+                                                    div { style: "display:flex;align-items:center;gap:12px;",
+                                                        div { style: "width:34px;height:34px;border-radius:999px;background:var(--surface-muted);display:flex;align-items:center;justify-content:center;",
+                                                            Icon { name: cicon, size: 17, color: c.color.clone() }
+                                                        }
+                                                        span { style: "font-size:14px;font-weight:500;", "{c.name}" }
+                                                    }
+                                                    if is_sel {
+                                                        Icon { name: "check", size: 16, color: "var(--primary)".to_string() }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

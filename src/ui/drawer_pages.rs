@@ -2,11 +2,22 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto, TagDto, UserInfo,
-    APP_VERSION,
+    ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto, TagDto, UpdateCategoryInput,
+    UserInfo, APP_VERSION,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 use crate::ui::ThemeMode;
+
+const CATEGORY_COLOR_SWATCHES: [&str; 8] = [
+    "#E11D48", "#EA580C", "#F59E0B", "#10B981", "#0D9488", "#2563EB", "#9333EA", "#64748B",
+];
+
+#[derive(Clone, PartialEq)]
+enum CatModalMode {
+    CreateParent,
+    CreateChild(i64, String),
+    Edit(CategoryDto),
+}
 
 #[component]
 pub fn CategoriesAndTagsView(
@@ -15,31 +26,66 @@ pub fn CategoriesAndTagsView(
     tags: Vec<TagDto>,
     on_changed: EventHandler<()>,
 ) -> Element {
-    let mut cat_name = use_signal(String::new);
-    let mut cat_kind = use_signal(|| String::from("expense"));
-    let mut cat_icon = use_signal(|| String::from("utensils"));
+    let mut active_view = use_signal(|| "expense"); // "expense" | "income" | "tags"
+    let mut selected_parent_id = use_signal(|| Option::<i64>::None);
+    let mut search_kw = use_signal(String::new);
+    let mut show_tip = use_signal(|| true);
+    let mut show_favorites = use_signal(|| false);
+    let mut modal_mode = use_signal(|| Option::<CatModalMode>::None);
+
+    // Modal form signals
+    let mut form_name = use_signal(String::new);
+    let mut form_icon = use_signal(|| String::from("utensils"));
+    let mut form_color = use_signal(|| String::from("#E11D48"));
+    let mut form_saving = use_signal(|| false);
+
+    // Tag form
     let mut tag_name = use_signal(String::new);
     let mut err_msg = use_signal(|| Option::<String>::None);
 
-    let on_add_cat = move |ev: FormEvent| {
-        ev.prevent_default();
-        err_msg.set(None);
-        let input = CreateCategoryInput {
-            ledger_id,
-            name: cat_name(),
-            kind: cat_kind(),
-            icon: cat_icon(),
-            color: "#2563EB".to_string(),
-        };
-        spawn(async move {
-            match api::create_category(input).await {
-                Ok(_) => {
-                    cat_name.set(String::new());
-                    on_changed.call(());
-                }
-                Err(e) => err_msg.set(Some(e.to_string())),
-            }
-        });
+    let current_kind = if active_view() == "income" {
+        "income"
+    } else {
+        "expense"
+    };
+    let kw = search_kw().trim().to_lowercase();
+
+    let kind_cats: Vec<CategoryDto> = categories
+        .iter()
+        .filter(|c| c.kind == current_kind)
+        .cloned()
+        .collect();
+    let parents: Vec<CategoryDto> = kind_cats
+        .iter()
+        .filter(|c| c.parent_id.is_none())
+        .cloned()
+        .collect();
+    let favorites: Vec<CategoryDto> = kind_cats
+        .iter()
+        .filter(|c| c.is_favorite)
+        .cloned()
+        .collect();
+
+    // Ensure a valid parent is selected
+    let eff_parent_id = selected_parent_id()
+        .filter(|pid| parents.iter().any(|p| p.id == *pid))
+        .or_else(|| parents.first().map(|p| p.id));
+    let eff_parent = eff_parent_id.and_then(|pid| parents.iter().find(|p| p.id == pid).cloned());
+
+    let right_children: Vec<CategoryDto> = if !kw.is_empty() {
+        kind_cats
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains(&kw))
+            .cloned()
+            .collect()
+    } else if let Some(pid) = eff_parent_id {
+        kind_cats
+            .iter()
+            .filter(|c| c.parent_id == Some(pid))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let on_add_tag = move |ev: FormEvent| {
@@ -62,60 +108,275 @@ pub fn CategoriesAndTagsView(
             div { class: "alert-error", "{err}" }
         }
 
-        div { class: "card",
-            h3 { style: "margin:0 0 12px;font-size:15px;", "新增收支分类" }
-            form { onsubmit: on_add_cat,
-                div { style: "display:grid;grid-template-columns:1fr 96px;gap:8px;margin-bottom:10px;",
-                    input {
-                        class: "input",
-                        placeholder: "分类名称（如：加油 / 咖啡）",
-                        value: "{cat_name}",
-                        oninput: move |e| cat_name.set(e.value()),
-                        required: true,
-                    }
-                    select { class: "select", value: "{cat_kind}", onchange: move |e| cat_kind.set(e.value()),
-                        option { value: "expense", "支出" }
-                        option { value: "income", "收入" }
-                    }
-                }
-                div { class: "form-label", "选择图标" }
-                div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;",
-                    for &(icon_key, label) in CATEGORY_ICON_OPTIONS {
-                        button {
-                            r#type: "button",
-                            key: "{icon_key}",
-                            title: "{label}",
-                            class: if cat_icon() == icon_key { "attr-pill active" } else { "attr-pill" },
-                            onclick: move |_| cat_icon.set(icon_key.to_string()),
-                            Icon { name: icon_key, size: 15 }
-                        }
-                    }
-                }
-                button { class: "btn btn-primary btn-block", r#type: "submit", "添加分类" }
+        div { class: "segment", style: "margin-bottom:10px;",
+            button {
+                r#type: "button",
+                class: if active_view() == "expense" { "seg-btn active" } else { "seg-btn" },
+                onclick: move |_| {
+                    active_view.set("expense");
+                    selected_parent_id.set(None);
+                },
+                "支出类别"
+            }
+            button {
+                r#type: "button",
+                class: if active_view() == "income" { "seg-btn active" } else { "seg-btn" },
+                onclick: move |_| {
+                    active_view.set("income");
+                    selected_parent_id.set(None);
+                },
+                "收入类别"
+            }
+            button {
+                r#type: "button",
+                class: if active_view() == "tags" { "seg-btn active" } else { "seg-btn" },
+                onclick: move |_| active_view.set("tags"),
+                "标签管理"
             }
         }
 
-        div { class: "card",
-            h3 { style: "margin:0 0 12px;font-size:15px;", "现有分类" }
-            div { class: "cat-grid",
-                for cat in categories {
-                    {
-                        let cid = cat.id;
-                        let icon_key = normalize_icon_key(&cat.icon);
-                        rsx! {
-                            div { class: "cat-chip", key: "{cat.id}",
-                                Icon { name: icon_key, size: 18, color: cat.color.clone() }
-                                span { "{cat.name}" }
-                                button {
-                                    style: "border:none;background:none;color:var(--text-muted);font-size:11px;cursor:pointer;",
-                                    onclick: move |_| {
-                                        spawn(async move {
-                                            if api::delete_category(ledger_id, cid).await.is_ok() {
-                                                on_changed.call(());
+        if active_view() == "tags" {
+            div { class: "card",
+                h3 { style: "margin:0 0 12px;font-size:15px;", "标签管理（#Tag）" }
+                form { onsubmit: on_add_tag, style: "display:flex;gap:8px;margin-bottom:12px;",
+                    input {
+                        class: "input",
+                        placeholder: "输入新标签（如：微信 / 出差 / 宠物）",
+                        value: "{tag_name}",
+                        oninput: move |e| tag_name.set(e.value()),
+                        required: true,
+                    }
+                    button { class: "btn btn-primary", r#type: "submit", style: "flex-shrink:0;", "添加" }
+                }
+                if tags.is_empty() {
+                    div { style: "font-size:13px;color:var(--text-muted);", "暂无自定义标签，记账时也可随时新建。" }
+                } else {
+                    div { style: "display:flex;flex-wrap:wrap;gap:8px;",
+                        for tg in tags {
+                            {
+                                let tid = tg.id;
+                                rsx! {
+                                    span { class: "attr-pill active", key: "{tg.id}",
+                                        "#{tg.name}"
+                                        button {
+                                            r#type: "button",
+                                            style: "border:none;background:none;color:inherit;cursor:pointer;padding:0;display:inline-flex;",
+                                            onclick: move |_| {
+                                                spawn(async move {
+                                                    if api::delete_tag(ledger_id, tid).await.is_ok() {
+                                                        on_changed.call(());
+                                                    }
+                                                });
+                                            },
+                                            Icon { name: "x", size: 13 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if show_tip() {
+                div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;background:var(--primary-soft);color:var(--text);font-size:12px;line-height:1.5;margin-bottom:10px;",
+                    span { "选中大类后，再次点击大类名称可编辑大类。点击右侧星标可设为常用类别。" }
+                    button {
+                        r#type: "button",
+                        class: "icon-btn",
+                        style: "flex-shrink:0;padding:2px;",
+                        onclick: move |_| show_tip.set(false),
+                        Icon { name: "x", size: 14 }
+                    }
+                }
+            }
+
+            div { class: "card", style: "padding:10px 12px;margin-bottom:10px;",
+                input {
+                    class: "input",
+                    style: "padding:7px 10px;font-size:13px;",
+                    placeholder: "搜索大类或小类...",
+                    value: "{search_kw}",
+                    oninput: move |e| search_kw.set(e.value()),
+                }
+            }
+
+            // Favorites collapsible header
+            div { class: "card", style: "padding:10px 14px;margin-bottom:10px;",
+                div {
+                    style: "display:flex;align-items:center;justify-content:space-between;cursor:pointer;",
+                    onclick: move |_| show_favorites.set(!show_favorites()),
+                    span { style: "font-size:14px;font-weight:600;", "常用类别" }
+                    span { style: "font-size:13px;color:var(--text-muted);display:inline-flex;align-items:center;gap:4px;",
+                        "{favorites.len()}"
+                        Icon { name: "chevron-right", size: 15 }
+                    }
+                }
+                if show_favorites() {
+                    if favorites.is_empty() {
+                        div { style: "font-size:12px;color:var(--text-muted);margin-top:8px;",
+                            "暂无常用类别，点击下方小类右侧星标即可收藏。"
+                        }
+                    } else {
+                        div { style: "display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;",
+                            for fav in &favorites {
+                                {
+                                    let fid = fav.id;
+                                    rsx! {
+                                        span { class: "attr-pill active", key: "fav-{fid}",
+                                            Icon { name: normalize_icon_key(&fav.icon), size: 13 }
+                                            "{fav.name}"
+                                            button {
+                                                r#type: "button",
+                                                style: "border:none;background:none;color:inherit;cursor:pointer;padding:0;display:inline-flex;",
+                                                onclick: move |_| {
+                                                    spawn(async move {
+                                                        if api::toggle_category_favorite(ledger_id, fid, false).await.is_ok() {
+                                                            on_changed.call(());
+                                                        }
+                                                    });
+                                                },
+                                                Icon { name: "x", size: 12 }
                                             }
-                                        });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Two-pane Master-Detail Category Manager (aligned with screenshots 1 & 3)
+            div {
+                class: "card",
+                style: "padding:0;overflow:hidden;display:flex;min-height:420px;",
+                // Left Pane: 大类列表
+                div { style: "width:108px;flex-shrink:0;background:var(--surface-muted);display:flex;flex-direction:column;border-right:1px solid var(--border);",
+                    div { style: "flex:1;overflow-y:auto;",
+                        for p in &parents {
+                            {
+                                let pid = p.id;
+                                let is_sel = eff_parent_id == Some(pid);
+                                let p_clone = p.clone();
+                                rsx! {
+                                    div {
+                                        key: "par-{pid}",
+                                        style: if is_sel {
+                                            "padding:14px 10px;font-size:14px;font-weight:600;color:var(--primary);background:var(--surface);border-left:3px solid var(--primary);cursor:pointer;"
+                                        } else {
+                                            "padding:14px 10px;font-size:14px;color:var(--text);border-left:3px solid transparent;cursor:pointer;"
+                                        },
+                                        onclick: move |_| {
+                                            if is_sel {
+                                                // Clicking an already selected 大类 opens edit modal
+                                                form_name.set(p_clone.name.clone());
+                                                form_icon.set(normalize_icon_key(&p_clone.icon).to_string());
+                                                form_color.set(p_clone.color.clone());
+                                                modal_mode.set(Some(CatModalMode::Edit(p_clone.clone())));
+                                            } else {
+                                                selected_parent_id.set(Some(pid));
+                                            }
+                                        },
+                                        "{p.name}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        style: "border:none;border-top:1px solid var(--border);background:var(--surface);color:var(--primary);padding:12px 8px;font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:4px;",
+                        onclick: move |_| {
+                            form_name.set(String::new());
+                            form_icon.set("utensils".to_string());
+                            form_color.set(if current_kind == "income" { "#10B981".to_string() } else { "#E11D48".to_string() });
+                            modal_mode.set(Some(CatModalMode::CreateParent));
+                        },
+                        Icon { name: "plus", size: 15 }
+                        "大类"
+                    }
+                }
+
+                // Right Pane: 小类列表
+                div { style: "flex:1;display:flex;flex-direction:column;background:var(--surface);",
+                    div { style: "flex:1;overflow-y:auto;",
+                        if right_children.is_empty() {
+                            div { style: "padding:36px 16px;text-align:center;color:var(--text-muted);font-size:13px;",
+                                if !kw.is_empty() {
+                                    "未找到匹配的类别"
+                                } else {
+                                    "该大类下暂无小类，点击下方「+ 新增小类」添加"
+                                }
+                            }
+                        } else {
+                            for child in &right_children {
+                                {
+                                    let cid = child.id;
+                                    let is_fav = child.is_favorite;
+                                    let c_clone = child.clone();
+                                    let icon_key = normalize_icon_key(&child.icon);
+                                    rsx! {
+                                        div {
+                                            key: "chi-{cid}",
+                                            style: "display:flex;align-items:center;justify-content:space-between;padding:11px 14px;border-bottom:1px solid var(--border);gap:10px;",
+                                            div {
+                                                style: "display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;",
+                                                onclick: move |_| {
+                                                    form_name.set(c_clone.name.clone());
+                                                    form_icon.set(normalize_icon_key(&c_clone.icon).to_string());
+                                                    form_color.set(c_clone.color.clone());
+                                                    modal_mode.set(Some(CatModalMode::Edit(c_clone.clone())));
+                                                },
+                                                div {
+                                                    style: "width:34px;height:34px;border-radius:999px;background:var(--surface-muted);display:flex;align-items:center;justify-content:center;flex-shrink:0;",
+                                                    Icon { name: icon_key, size: 17, color: child.color.clone() }
+                                                }
+                                                span { style: "font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;",
+                                                    "{child.name}"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                title: if is_fav { "取消常用" } else { "设为常用" },
+                                                style: if is_fav {
+                                                    "border:none;background:none;font-size:18px;color:#F59E0B;cursor:pointer;padding:4px 6px;"
+                                                } else {
+                                                    "border:none;background:none;font-size:18px;color:var(--text-muted);cursor:pointer;padding:4px 6px;"
+                                                },
+                                                onclick: move |_| {
+                                                    spawn(async move {
+                                                        if api::toggle_category_favorite(ledger_id, cid, !is_fav).await.is_ok() {
+                                                            on_changed.call(());
+                                                        }
+                                                    });
+                                                },
+                                                if is_fav { "★" } else { "☆" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref parent) = eff_parent {
+                        {
+                            let pid = parent.id;
+                            let pname = parent.name.clone();
+                            let pcolor = parent.color.clone();
+                            let picon = normalize_icon_key(&parent.icon).to_string();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    style: "border:none;border-top:1px solid var(--border);background:var(--surface);color:var(--primary);padding:12px 14px;font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:4px;",
+                                    onclick: move |_| {
+                                        form_name.set(String::new());
+                                        form_icon.set(picon.clone());
+                                        form_color.set(pcolor.clone());
+                                        modal_mode.set(Some(CatModalMode::CreateChild(pid, pname.clone())));
                                     },
-                                    "删除"
+                                    Icon { name: "plus", size: 15 }
+                                    "新增小类"
                                 }
                             }
                         }
@@ -124,39 +385,154 @@ pub fn CategoriesAndTagsView(
             }
         }
 
-        div { class: "card",
-            h3 { style: "margin:0 0 12px;font-size:15px;", "标签管理（#Tag）" }
-            form { onsubmit: on_add_tag, style: "display:flex;gap:8px;margin-bottom:12px;",
-                input {
-                    class: "input",
-                    placeholder: "输入新标签（如：微信 / 出差 / 宠物）",
-                    value: "{tag_name}",
-                    oninput: move |e| tag_name.set(e.value()),
-                    required: true,
-                }
-                button { class: "btn btn-primary", r#type: "submit", style: "flex-shrink:0;", "添加" }
-            }
-            if tags.is_empty() {
-                div { style: "font-size:13px;color:var(--text-muted);", "暂无自定义标签，记账时也可随时新建。" }
-            } else {
-                div { style: "display:flex;flex-wrap:wrap;gap:8px;",
-                    for tg in tags {
-                        {
-                            let tid = tg.id;
-                            rsx! {
-                                span { class: "attr-pill active", key: "{tg.id}",
-                                    "#{tg.name}"
-                                    button {
-                                        r#type: "button",
-                                        style: "border:none;background:none;color:inherit;cursor:pointer;padding:0;display:inline-flex;",
-                                        onclick: move |_| {
-                                            spawn(async move {
-                                                if api::delete_tag(ledger_id, tid).await.is_ok() {
-                                                    on_changed.call(());
+        if let Some(mode) = modal_mode() {
+            {
+                let modal_title = match &mode {
+                    CatModalMode::CreateParent => {
+                        if current_kind == "income" { "新增收入大类".to_string() } else { "新增支出大类".to_string() }
+                    }
+                    CatModalMode::CreateChild(_, pname) => format!("在「{pname}」下新增小类"),
+                    CatModalMode::Edit(c) => {
+                        if c.parent_id.is_none() { format!("编辑大类「{}」", c.name) } else { format!("编辑小类「{}」", c.name) }
+                    }
+                };
+                let mode_submit = mode.clone();
+                let editing_cat = match &mode {
+                    CatModalMode::Edit(c) => Some(c.clone()),
+                    _ => None,
+                };
+                rsx! {
+                    div {
+                        class: "sheet-backdrop",
+                        onclick: move |_| modal_mode.set(None),
+                        div {
+                            class: "sheet-panel",
+                            onclick: move |ev| ev.stop_propagation(),
+                            div { class: "sheet-header",
+                                h3 { class: "sheet-title", "{modal_title}" }
+                                button { class: "icon-btn", r#type: "button", onclick: move |_| modal_mode.set(None),
+                                    Icon { name: "x", size: 16 }
+                                }
+                            }
+                            form {
+                                onsubmit: move |ev: FormEvent| {
+                                    ev.prevent_default();
+                                    if form_saving() {
+                                        return;
+                                    }
+                                    err_msg.set(None);
+                                    form_saving.set(true);
+                                    let m = mode_submit.clone();
+                                    let n = form_name();
+                                    let ic = form_icon();
+                                    let col = form_color();
+                                    let k = current_kind.to_string();
+                                    spawn(async move {
+                                        let res = match m {
+                                            CatModalMode::CreateParent => api::create_category(CreateCategoryInput {
+                                                ledger_id,
+                                                parent_id: None,
+                                                name: n,
+                                                kind: k,
+                                                icon: ic,
+                                                color: col,
+                                            })
+                                            .await
+                                            .map(|new_id| {
+                                                selected_parent_id.set(Some(new_id));
+                                            }),
+                                            CatModalMode::CreateChild(pid, _) => api::create_category(CreateCategoryInput {
+                                                ledger_id,
+                                                parent_id: Some(pid),
+                                                name: n,
+                                                kind: k,
+                                                icon: ic,
+                                                color: col,
+                                            })
+                                            .await
+                                            .map(|_| ()),
+                                            CatModalMode::Edit(orig) => api::update_category(UpdateCategoryInput {
+                                                id: orig.id,
+                                                ledger_id,
+                                                parent_id: orig.parent_id,
+                                                name: n,
+                                                icon: ic,
+                                                color: col,
+                                            })
+                                            .await,
+                                        };
+                                        form_saving.set(false);
+                                        match res {
+                                            Ok(_) => {
+                                                modal_mode.set(None);
+                                                on_changed.call(());
+                                            }
+                                            Err(e) => err_msg.set(Some(e.to_string())),
+                                        }
+                                    });
+                                },
+                                div { class: "form-group",
+                                    label { class: "form-label", "类别名称" }
+                                    input {
+                                        class: "input",
+                                        placeholder: "例如：早餐 / 加油 / 外卖会员",
+                                        value: "{form_name}",
+                                        oninput: move |e| form_name.set(e.value()),
+                                        required: true,
+                                    }
+                                }
+                                div { class: "form-label", "图标" }
+                                div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;",
+                                    for &(icon_key, label) in CATEGORY_ICON_OPTIONS {
+                                        button {
+                                            r#type: "button",
+                                            key: "micon-{icon_key}",
+                                            title: "{label}",
+                                            class: if form_icon() == icon_key { "attr-pill active" } else { "attr-pill" },
+                                            onclick: move |_| form_icon.set(icon_key.to_string()),
+                                            Icon { name: icon_key, size: 15 }
+                                        }
+                                    }
+                                }
+                                div { class: "form-label", "图标颜色" }
+                                div { style: "display:flex;gap:8px;margin-bottom:14px;",
+                                    for swatch in CATEGORY_COLOR_SWATCHES {
+                                        button {
+                                            r#type: "button",
+                                            key: "col-{swatch}",
+                                            style: if form_color() == swatch {
+                                                format!("width:24px;height:24px;border-radius:999px;background:{swatch};border:2.5px solid var(--text);cursor:pointer;")
+                                            } else {
+                                                format!("width:24px;height:24px;border-radius:999px;background:{swatch};border:2px solid transparent;cursor:pointer;")
+                                            },
+                                            onclick: move |_| form_color.set(swatch.to_string()),
+                                        }
+                                    }
+                                }
+                                div { class: "btn-row",
+                                    if let Some(ec) = editing_cat {
+                                        {
+                                            let del_id = ec.id;
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "btn btn-danger",
+                                                    onclick: move |_| {
+                                                        spawn(async move {
+                                                            if api::delete_category(ledger_id, del_id).await.is_ok() {
+                                                                modal_mode.set(None);
+                                                                on_changed.call(());
+                                                            }
+                                                        });
+                                                    },
+                                                    "删除"
                                                 }
-                                            });
-                                        },
-                                        Icon { name: "x", size: 13 }
+                                            }
+                                        }
+                                    }
+                                    button { r#type: "button", class: "btn btn-secondary", onclick: move |_| modal_mode.set(None), "取消" }
+                                    button { r#type: "submit", class: "btn btn-primary", style: "flex:1;", disabled: form_saving(),
+                                        if form_saving() { "保存中..." } else { "保存" }
                                     }
                                 }
                             }

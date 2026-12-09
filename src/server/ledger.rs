@@ -8,7 +8,7 @@ use crate::models::{
     AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto, CreateAccountInput,
     CreateCategoryInput, CreditCardStatusDto, MonthlySummaryDto, MonthlyTrendPointDto,
     SaveTransactionInput, StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto,
-    UpdateAccountInput, UserInfo,
+    UpdateAccountInput, UpdateCategoryInput, UserInfo,
 };
 use crate::server::auth::{local_str_to_utc_rfc3339, parse_user_tz, utc_rfc3339_to_local_parts};
 use crate::server::crypto::{decrypt_string, encrypt_string};
@@ -761,10 +761,10 @@ pub async fn list_categories(
     ensure_ledger_access(pool, user.id, ledger_id, false).await?;
     let rows = sqlx::query(
         r#"
-        SELECT id, ledger_id, name, kind, icon, color, sort_order
+        SELECT id, ledger_id, parent_id, name, kind, icon, color, sort_order, is_favorite
         FROM categories
         WHERE ledger_id = ? AND is_archived = 0
-        ORDER BY kind ASC, sort_order ASC, id ASC
+        ORDER BY kind ASC, (parent_id IS NOT NULL) ASC, sort_order ASC, id ASC
         "#,
     )
     .bind(ledger_id)
@@ -777,11 +777,13 @@ pub async fn list_categories(
         .map(|r| CategoryDto {
             id: r.get("id"),
             ledger_id: r.get("ledger_id"),
+            parent_id: r.get("parent_id"),
             name: r.get("name"),
             kind: r.get("kind"),
             icon: r.get("icon"),
             color: r.get("color"),
             sort_order: r.get("sort_order"),
+            is_favorite: r.get::<i64, _>("is_favorite") != 0,
         })
         .collect())
 }
@@ -796,20 +798,107 @@ pub async fn create_category(
     if name.is_empty() {
         return Err("分类名称不能为空".to_string());
     }
+    let mut color = input.color.trim().to_string();
+    let mut kind = input.kind.clone();
+
+    if let Some(pid) = input.parent_id {
+        let prow = sqlx::query(
+            "SELECT kind, color, parent_id FROM categories WHERE id = ? AND ledger_id = ? AND is_archived = 0",
+        )
+        .bind(pid)
+        .bind(input.ledger_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("查询父级大类失败: {}", e))?
+        .ok_or_else(|| "所选父级大类不存在".to_string())?;
+        if prow.get::<Option<i64>, _>("parent_id").is_some() {
+            return Err("仅支持两级分类（大类 → 小类）".to_string());
+        }
+        kind = prow.get("kind");
+        if color.is_empty() {
+            color = prow.get("color");
+        }
+    }
+    if color.is_empty() {
+        color = if kind == "income" {
+            "#10B981".to_string()
+        } else {
+            "#E11D48".to_string()
+        };
+    }
+
     let now = Utc::now().to_rfc3339();
     let res = sqlx::query(
-        "INSERT INTO categories (ledger_id, name, kind, icon, color, sort_order, created_at) VALUES (?, ?, ?, ?, ?, 99, ?)",
+        "INSERT INTO categories (ledger_id, parent_id, name, kind, icon, color, sort_order, is_favorite, created_at) VALUES (?, ?, ?, ?, ?, ?, 99, 0, ?)",
     )
     .bind(input.ledger_id)
+    .bind(input.parent_id)
     .bind(name)
-    .bind(input.kind)
-    .bind(if input.icon.trim().is_empty() { "📌" } else { input.icon.trim() })
-    .bind(if input.color.trim().is_empty() { "#2563EB" } else { input.color.trim() })
+    .bind(&kind)
+    .bind(if input.icon.trim().is_empty() { "bookmark" } else { input.icon.trim() })
+    .bind(&color)
     .bind(now)
     .execute(pool)
     .await
     .map_err(|e| format!("创建分类失败: {}", e))?;
     Ok(res.last_insert_rowid())
+}
+
+pub async fn update_category(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    input: UpdateCategoryInput,
+) -> Result<(), String> {
+    ensure_ledger_access(pool, user.id, input.ledger_id, true).await?;
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("分类名称不能为空".to_string());
+    }
+    if input.parent_id == Some(input.id) {
+        return Err("不能将分类设为自己的父级".to_string());
+    }
+    let icon = if input.icon.trim().is_empty() {
+        "bookmark"
+    } else {
+        input.icon.trim()
+    };
+    let color = if input.color.trim().is_empty() {
+        "#2563EB"
+    } else {
+        input.color.trim()
+    };
+
+    sqlx::query(
+        "UPDATE categories SET name = ?, icon = ?, color = ?, parent_id = ? WHERE id = ? AND ledger_id = ?",
+    )
+    .bind(name)
+    .bind(icon)
+    .bind(color)
+    .bind(input.parent_id)
+    .bind(input.id)
+    .bind(input.ledger_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("更新分类失败: {}", e))?;
+    Ok(())
+}
+
+pub async fn toggle_category_favorite(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    category_id: i64,
+    is_favorite: bool,
+) -> Result<(), String> {
+    ensure_ledger_access(pool, user.id, ledger_id, true).await?;
+    sqlx::query("UPDATE categories SET is_favorite = ? WHERE id = ? AND ledger_id = ?")
+        .bind(if is_favorite { 1 } else { 0 })
+        .bind(category_id)
+        .bind(ledger_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("更新常用分类失败: {}", e))?;
+    Ok(())
 }
 
 pub async fn delete_category(
@@ -819,12 +908,15 @@ pub async fn delete_category(
     category_id: i64,
 ) -> Result<(), String> {
     ensure_ledger_access(pool, user.id, ledger_id, true).await?;
-    sqlx::query("UPDATE categories SET is_archived = 1 WHERE id = ? AND ledger_id = ?")
-        .bind(category_id)
-        .bind(ledger_id)
-        .execute(pool)
-        .await
-        .map_err(|e| format!("删除分类失败: {}", e))?;
+    sqlx::query(
+        "UPDATE categories SET is_archived = 1 WHERE (id = ? OR parent_id = ?) AND ledger_id = ?",
+    )
+    .bind(category_id)
+    .bind(category_id)
+    .bind(ledger_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("删除分类失败: {}", e))?;
     Ok(())
 }
 
@@ -1051,7 +1143,7 @@ pub async fn list_transactions(
             t.to_account_id,
             COALESCE(NULLIF(TRIM(a2.alias), ''), a2.name) AS to_account_name,
             t.category_id,
-            c.name AS category_name,
+            CASE WHEN cp.name IS NOT NULL THEN cp.name || '-' || c.name ELSE c.name END AS category_name,
             c.icon AS category_icon,
             c.color AS category_color,
             t.tx_type,
@@ -1075,6 +1167,7 @@ pub async fn list_transactions(
         LEFT JOIN accounts a ON a.id = t.account_id
         LEFT JOIN accounts a2 ON a2.id = t.to_account_id
         LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
         LEFT JOIN users u ON u.id = t.created_by_user_id
         WHERE t.ledger_id = ?
         "#,
@@ -1495,6 +1588,7 @@ pub async fn get_stats_overview(
     ];
 
     let group_expr = match dimension {
+        "parent_category" => "COALESCE(cp.name, c.name, '未分类')",
         "merchant" => "CASE WHEN TRIM(t.merchant) = '' THEN '未填写商家' ELSE t.merchant END",
         "account" => "COALESCE(NULLIF(TRIM(a.alias), ''), a.name, '未指定账户')",
         "member" => "COALESCE(u.display_name, '自己')",
@@ -1578,6 +1672,7 @@ pub async fn get_stats_overview(
                        COUNT(1) AS cnt
                 FROM transactions t
                 LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
                 LEFT JOIN accounts a ON a.id = t.account_id
                 LEFT JOIN users u ON u.id = t.created_by_user_id
                 WHERE t.ledger_id = ? AND t.status = 'confirmed' AND t.include_in_stats = 1
@@ -1593,6 +1688,7 @@ pub async fn get_stats_overview(
                        COUNT(1) AS cnt
                 FROM transactions t
                 LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
                 LEFT JOIN accounts a ON a.id = t.account_id
                 LEFT JOIN users u ON u.id = t.created_by_user_id
                 WHERE t.ledger_id = ? AND t.status = 'confirmed' AND t.include_in_stats = 1
@@ -1693,7 +1789,7 @@ pub async fn get_account_detail(
             t.to_account_id,
             COALESCE(NULLIF(TRIM(a2.alias), ''), a2.name) AS to_account_name,
             t.category_id,
-            c.name AS category_name,
+            CASE WHEN cp.name IS NOT NULL THEN cp.name || '-' || c.name ELSE c.name END AS category_name,
             c.icon AS category_icon,
             c.color AS category_color,
             t.tx_type,
@@ -1717,6 +1813,7 @@ pub async fn get_account_detail(
         LEFT JOIN accounts a ON a.id = t.account_id
         LEFT JOIN accounts a2 ON a2.id = t.to_account_id
         LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
         LEFT JOIN users u ON u.id = t.created_by_user_id
         WHERE t.ledger_id = ?
           AND t.status = 'confirmed'

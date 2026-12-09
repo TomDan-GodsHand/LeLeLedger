@@ -3,8 +3,9 @@ use dioxus::prelude::*;
 use crate::models::{format_cents, StatsOverviewDto, StatsSliceDto};
 use crate::ui::icons::Icon;
 
-const DIM_OPTIONS: [(&str, &str); 5] = [
-    ("category", "分类"),
+const DIM_OPTIONS: [(&str, &str); 6] = [
+    ("category", "小类"),
+    ("parent_category", "大类"),
     ("tag", "标签"),
     ("member", "成员"),
     ("merchant", "商家"),

@@ -5,7 +5,7 @@ use crate::models::{
     CreateAccountInput, CreateCategoryInput, CreateImapSourceInput, CreateParseRuleInput,
     CreatedApiTokenDto, InboundSourceDto, LlmConfigDto, MonthlySummaryDto, OutlookDeviceAuthDto,
     ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto,
-    SyncReportDto, TagDto, TransactionDto, UpdateAccountInput, UserInfo,
+    SyncReportDto, TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo,
 };
 
 #[server]
@@ -232,6 +232,32 @@ pub async fn create_category(input: CreateCategoryInput) -> Result<i64, ServerFn
         .await
         .map_err(ServerFnError::new)?;
     crate::server::ledger::create_category(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn update_category(input: UpdateCategoryInput) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::update_category(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn toggle_category_favorite(
+    ledger_id: i64,
+    category_id: i64,
+    is_favorite: bool,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::toggle_category_favorite(pool, &user, ledger_id, category_id, is_favorite)
         .await
         .map_err(ServerFnError::new)
 }
