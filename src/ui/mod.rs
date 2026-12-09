@@ -548,6 +548,9 @@ fn MainWorkspace(
 
                         TransactionListView {
                             transactions: transactions(),
+                            accounts: accounts(),
+                            categories: categories(),
+                            tags: tags(),
                             hide_amounts: hide_amounts(),
                             on_select: move |tx: TransactionDto| {
                                 editing_tx.set(Some(tx));

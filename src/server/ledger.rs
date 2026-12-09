@@ -1342,6 +1342,129 @@ pub async fn delete_transaction(
     Ok(())
 }
 
+/// Merge a pending transaction flagged as `possible_duplicate_of` into its existing target transaction.
+/// Preserves richer merchant/account/category/note/tags on the target transaction and removes the duplicate.
+pub async fn merge_duplicate_transaction(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    pending_tx_id: i64,
+) -> Result<i64, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, true).await?;
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("开启合并事务失败: {}", e))?;
+
+    let dup_row = sqlx::query(
+        r#"
+        SELECT id, account_id, category_id, merchant, note, possible_duplicate_of
+        FROM transactions
+        WHERE id = ? AND ledger_id = ?
+        "#,
+    )
+    .bind(pending_tx_id)
+    .bind(ledger_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("查询待合并流水失败: {}", e))?
+    .ok_or_else(|| "待合并流水不存在".to_string())?;
+
+    let target_id: i64 = dup_row
+        .get::<Option<i64>, _>("possible_duplicate_of")
+        .ok_or_else(|| "该流水未关联疑似重复原记录".to_string())?;
+
+    let target_row = sqlx::query(
+        r#"
+        SELECT id, account_id, category_id, merchant, note
+        FROM transactions
+        WHERE id = ? AND ledger_id = ?
+        "#,
+    )
+    .bind(target_id)
+    .bind(ledger_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("查询原流水失败: {}", e))?
+    .ok_or_else(|| "原流水已被删除，请直接确认或忽略此记录".to_string())?;
+
+    let dup_account: Option<i64> = dup_row.get("account_id");
+    let dup_category: Option<i64> = dup_row.get("category_id");
+    let dup_merchant: String = dup_row.get("merchant");
+    let dup_note: String = dup_row.get("note");
+
+    let target_account: Option<i64> = target_row.get("account_id");
+    let target_category: Option<i64> = target_row.get("category_id");
+    let target_merchant: String = target_row.get("merchant");
+    let target_note: String = target_row.get("note");
+
+    let merged_account = target_account.or(dup_account);
+    let merged_category = target_category.or(dup_category);
+    let merged_merchant = if target_merchant.trim().is_empty() {
+        dup_merchant.trim().to_string()
+    } else {
+        target_merchant
+    };
+    let merged_note = {
+        let t_trim = target_note.trim();
+        let d_trim = dup_note.trim();
+        if d_trim.is_empty() || t_trim.contains(d_trim) {
+            target_note
+        } else if t_trim.is_empty() {
+            d_trim.to_string()
+        } else {
+            format!("{t_trim} | 合并备注: {d_trim}")
+        }
+    };
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        UPDATE transactions
+        SET account_id = ?, category_id = ?, merchant = ?, note = ?, updated_at = ?
+        WHERE id = ? AND ledger_id = ?
+        "#,
+    )
+    .bind(merged_account)
+    .bind(merged_category)
+    .bind(&merged_merchant)
+    .bind(&merged_note)
+    .bind(&now)
+    .bind(target_id)
+    .bind(ledger_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("更新合并目标流水失败: {}", e))?;
+
+    // Copy any tags from duplicate onto target
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id)
+        SELECT ?, tag_id FROM transaction_tags WHERE transaction_id = ?
+        "#,
+    )
+    .bind(target_id)
+    .bind(pending_tx_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("合并标签失败: {}", e))?;
+
+    // Remove the redundant duplicate row
+    sqlx::query("DELETE FROM transactions WHERE id = ? AND ledger_id = ?")
+        .bind(pending_tx_id)
+        .bind(ledger_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("删除重复流水失败: {}", e))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("提交合并事务失败: {}", e))?;
+
+    Ok(target_id)
+}
+
 pub fn current_local_year_month(tz_str: &str) -> (i32, u32) {
     let tz = parse_user_tz(tz_str);
     let now = Utc::now().with_timezone(&tz);
@@ -1368,12 +1491,12 @@ pub async fn get_stats_overview(
     let (start_utc, end_utc) = month_utc_bounds(year, month, &user.timezone)?;
 
     let palette = [
-        "#E11D48", "#F59E0B", "#2563EB", "#10B981", "#8B5CF6", "#06B6D4", "#64748B",
+        "#EF4444", "#F59E0B", "#EA580C", "#38BDF8", "#2563EB", "#8B5CF6", "#64748B",
     ];
 
     let group_expr = match dimension {
         "merchant" => "CASE WHEN TRIM(t.merchant) = '' THEN '未填写商家' ELSE t.merchant END",
-        "account" => "COALESCE(a.name, '未指定账户')",
+        "account" => "COALESCE(NULLIF(TRIM(a.alias), ''), a.name, '未指定账户')",
         "member" => "COALESCE(u.display_name, '自己')",
         _ => "COALESCE(c.name, '未分类')",
     };
@@ -1389,9 +1512,9 @@ pub async fn get_stats_overview(
             if amount_cents <= 0 {
                 continue;
             }
-            if idx < 5 {
+            if idx < 4 {
                 let color = if is_income {
-                    ["#10B981", "#059669", "#2563EB", "#06B6D4", "#64748B"][idx].to_string()
+                    ["#0D9488", "#10B981", "#2563EB", "#06B6D4"][idx].to_string()
                 } else {
                     palette[idx % palette.len()].to_string()
                 };
@@ -1410,7 +1533,7 @@ pub async fn get_stats_overview(
             slices.push(StatsSliceDto {
                 label: "其他".to_string(),
                 amount_cents: other_cents,
-                color: "#94A3B8".to_string(),
+                color: "#3B82F6".to_string(),
                 count: other_count,
             });
         }
@@ -1500,15 +1623,18 @@ pub async fn get_stats_overview(
     let income_count: i64 = inc_rows.iter().map(|r| r.get::<i64, _>("cnt")).sum();
     let summary = get_monthly_summary(pool, user, ledger_id, year, month).await?;
 
-    // Compute days elapsed in target month (for daily average)
+    // Compute days elapsed in target month (for daily averages)
     let tz = parse_user_tz(&user.timezone);
     let now_local = Utc::now().with_timezone(&tz);
     let days_divisor = if now_local.year() == year && now_local.month() == month {
         now_local.day().max(1) as i64
     } else {
-        30
+        days_in_month(year, month).max(1) as i64
     };
     let daily_avg_expense_cents = summary.net_expense_cents / days_divisor;
+    let daily_avg_income_cents = summary.income_cents / days_divisor;
+    let balance_cents = summary.income_cents - summary.net_expense_cents;
+    let daily_avg_balance_cents = balance_cents / days_divisor;
 
     // 6-month trend ending at (year, month)
     let mut trend = Vec::with_capacity(6);
@@ -1534,6 +1660,9 @@ pub async fn get_stats_overview(
         daily_avg_expense_cents,
         income_total_cents: summary.income_cents,
         income_count,
+        daily_avg_income_cents,
+        balance_cents,
+        daily_avg_balance_cents,
         expense_slices: build_slices(exp_rows, false),
         income_slices: build_slices(inc_rows, true),
         trend,

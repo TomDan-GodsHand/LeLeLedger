@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use dioxus::prelude::*;
 
-use crate::models::{format_cents, tx_type_label, TransactionDto};
+use crate::models::{
+    format_cents, tx_type_label, AccountDto, CategoryDto, TagDto, TransactionDto,
+};
 use crate::ui::icons::{normalize_icon_key, Icon};
 
 pub fn format_money_or_mask(cents: i64, hidden: bool) -> String {
@@ -16,9 +18,19 @@ pub fn format_money_or_mask(cents: i64, hidden: bool) -> String {
 #[component]
 pub fn TransactionListView(
     transactions: Vec<TransactionDto>,
+    accounts: Vec<AccountDto>,
+    categories: Vec<CategoryDto>,
+    tags: Vec<TagDto>,
     hide_amounts: bool,
     on_select: EventHandler<TransactionDto>,
 ) -> Element {
+    let mut keyword = use_signal(String::new);
+    let mut show_filters = use_signal(|| false);
+    let mut filter_type = use_signal(String::new);
+    let mut filter_account_id = use_signal(|| Option::<i64>::None);
+    let mut filter_category_id = use_signal(|| Option::<i64>::None);
+    let mut filter_tag_ids = use_signal(Vec::<i64>::new);
+
     if transactions.is_empty() {
         return rsx! {
             div { class: "card empty-state",
@@ -31,8 +43,91 @@ pub fn TransactionListView(
         };
     }
 
+    let kw = keyword().trim().to_lowercase();
+    let f_type = filter_type();
+    let f_acc = filter_account_id();
+    let f_cat = filter_category_id();
+    let f_tags = filter_tag_ids();
+
+    let active_filter_count = usize::from(!f_type.is_empty())
+        + usize::from(f_acc.is_some())
+        + usize::from(f_cat.is_some())
+        + f_tags.len();
+    let has_any_filter = !kw.is_empty() || active_filter_count > 0;
+
+    let filtered: Vec<TransactionDto> = transactions
+        .into_iter()
+        .filter(|tx| {
+            if !f_type.is_empty() && tx.tx_type != f_type {
+                return false;
+            }
+            if let Some(aid) = f_acc
+                && tx.account_id != Some(aid)
+                && tx.to_account_id != Some(aid)
+            {
+                return false;
+            }
+            if let Some(cid) = f_cat && tx.category_id != Some(cid) {
+                return false;
+            }
+            if !f_tags.is_empty()
+                && !f_tags
+                    .iter()
+                    .all(|tid| tx.tags.iter().any(|t| t.id == *tid))
+            {
+                return false;
+            }
+            if !kw.is_empty() {
+                let hay_merchant = tx.merchant.to_lowercase();
+                let hay_note = tx.note.to_lowercase();
+                let hay_cat = tx
+                    .category_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let hay_acc = tx
+                    .account_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                let hay_to = tx
+                    .to_account_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !hay_merchant.contains(&kw)
+                    && !hay_note.contains(&kw)
+                    && !hay_cat.contains(&kw)
+                    && !hay_acc.contains(&kw)
+                    && !hay_to.contains(&kw)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let filtered_count = filtered.len();
+    let filtered_income: i64 = filtered
+        .iter()
+        .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "income")
+        .map(|t| t.amount_cents)
+        .sum();
+    let filtered_net_expense: i64 = (filtered
+        .iter()
+        .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "expense")
+        .map(|t| t.amount_cents)
+        .sum::<i64>()
+        - filtered
+            .iter()
+            .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "refund")
+            .map(|t| t.amount_cents)
+            .sum::<i64>())
+    .max(0);
+
     let mut grouped: BTreeMap<String, Vec<TransactionDto>> = BTreeMap::new();
-    for tx in transactions {
+    for tx in filtered {
         grouped
             .entry(tx.occurred_date.clone())
             .or_default()
@@ -40,6 +135,131 @@ pub fn TransactionListView(
     }
 
     rsx! {
+        div { class: "card", style: "padding:10px 12px;margin-bottom:12px;",
+            div { style: "display:flex;align-items:center;gap:8px;",
+                input {
+                    class: "input",
+                    style: "flex:1;padding:7px 10px;font-size:13px;",
+                    placeholder: "搜索商家、备注、分类、账户...",
+                    value: "{keyword}",
+                    oninput: move |e| keyword.set(e.value()),
+                }
+                button {
+                    r#type: "button",
+                    class: if show_filters() || active_filter_count > 0 { "attr-pill active" } else { "attr-pill" },
+                    style: "flex-shrink:0;padding:7px 11px;",
+                    onclick: move |_| show_filters.set(!show_filters()),
+                    Icon { name: "sliders", size: 13 }
+                    if active_filter_count > 0 {
+                        "筛选 ({active_filter_count})"
+                    } else {
+                        "筛选"
+                    }
+                }
+                if has_any_filter {
+                    button {
+                        r#type: "button",
+                        class: "icon-btn",
+                        style: "font-size:12px;color:var(--text-muted);flex-shrink:0;",
+                        onclick: move |_| {
+                            keyword.set(String::new());
+                            filter_type.set(String::new());
+                            filter_account_id.set(None);
+                            filter_category_id.set(None);
+                            filter_tag_ids.set(Vec::new());
+                        },
+                        "重置"
+                    }
+                }
+            }
+
+            if show_filters() {
+                div { style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px;",
+                    div { style: "display:flex;flex-wrap:wrap;gap:6px;",
+                        for (code, label) in [
+                            ("", "全部类型"),
+                            ("expense", "支出"),
+                            ("income", "收入"),
+                            ("transfer", "转账/还款"),
+                            ("refund", "退款"),
+                        ] {
+                            button {
+                                r#type: "button",
+                                class: if filter_type() == code { "attr-pill active" } else { "attr-pill" },
+                                onclick: move |_| filter_type.set(code.to_string()),
+                                "{label}"
+                            }
+                        }
+                    }
+                    div { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px;",
+                        select {
+                            class: "select",
+                            style: "padding:7px 8px;font-size:13px;",
+                            value: "{filter_account_id().map(|v| v.to_string()).unwrap_or_default()}",
+                            onchange: move |e| filter_account_id.set(e.value().parse::<i64>().ok()),
+                            option { value: "", "全部账户" }
+                            for acc in &accounts {
+                                option { value: "{acc.id}", "{acc.select_label()}" }
+                            }
+                        }
+                        select {
+                            class: "select",
+                            style: "padding:7px 8px;font-size:13px;",
+                            value: "{filter_category_id().map(|v| v.to_string()).unwrap_or_default()}",
+                            onchange: move |e| filter_category_id.set(e.value().parse::<i64>().ok()),
+                            option { value: "", "全部分类" }
+                            for cat in &categories {
+                                option { value: "{cat.id}", "{cat.name}" }
+                            }
+                        }
+                    }
+                    if !tags.is_empty() {
+                        div { style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;",
+                            span { style: "font-size:12px;color:var(--text-muted);", "标签：" }
+                            for tg in &tags {
+                                {
+                                    let tid = tg.id;
+                                    let selected = filter_tag_ids().contains(&tid);
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            key: "ftag-{tid}",
+                                            class: if selected { "attr-pill active" } else { "attr-pill" },
+                                            onclick: move |_| {
+                                                let mut cur = filter_tag_ids();
+                                                if let Some(pos) = cur.iter().position(|x| *x == tid) {
+                                                    cur.remove(pos);
+                                                } else {
+                                                    cur.push(tid);
+                                                }
+                                                filter_tag_ids.set(cur);
+                                            },
+                                            "#{tg.name}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if has_any_filter {
+                div { style: "margin-top:8px;font-size:12px;color:var(--text-muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;",
+                    span { "筛选命中 {filtered_count} 笔" }
+                    span {
+                        "收入 {format_money_or_mask(filtered_income, hide_amounts)} · 净支出 {format_money_or_mask(filtered_net_expense, hide_amounts)}"
+                    }
+                }
+            }
+        }
+
+        if grouped.is_empty() {
+            div { class: "card empty-state",
+                div { "没有符合筛选条件的流水" }
+            }
+        }
+
         for (date, items) in grouped.into_iter().rev() {
             {
                 let day_income: i64 = items

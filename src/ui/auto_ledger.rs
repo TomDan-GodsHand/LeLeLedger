@@ -151,9 +151,27 @@ fn PendingListPanel(
                             }
                         }
                         div { class: "btn-row",
+                            if tx.possible_duplicate_of.is_some() {
+                                button {
+                                    class: "btn btn-primary",
+                                    style: "flex:1;padding:9px 12px;font-size:13px;background:#D97706;",
+                                    onclick: move |_| {
+                                        spawn(async move {
+                                            if api::merge_duplicate_transaction(ledger_id, tx_id).await.is_ok() {
+                                                on_changed.call(());
+                                            }
+                                        });
+                                    },
+                                    "一键合并"
+                                }
+                            }
                             button {
-                                class: "btn btn-primary",
-                                style: "flex:1;padding:9px 12px;font-size:13px;",
+                                class: if tx.possible_duplicate_of.is_some() { "btn btn-secondary" } else { "btn btn-primary" },
+                                style: if tx.possible_duplicate_of.is_some() {
+                                    "padding:9px 12px;font-size:13px;"
+                                } else {
+                                    "flex:1;padding:9px 12px;font-size:13px;"
+                                },
                                 onclick: move |_| {
                                     spawn(async move {
                                         if api::confirm_transaction(ledger_id, tx_id).await.is_ok() {

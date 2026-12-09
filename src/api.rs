@@ -400,6 +400,20 @@ pub async fn delete_transaction(ledger_id: i64, tx_id: i64) -> Result<(), Server
 }
 
 #[server]
+pub async fn merge_duplicate_transaction(
+    ledger_id: i64,
+    pending_tx_id: i64,
+) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::merge_duplicate_transaction(pool, &user, ledger_id, pending_tx_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
 pub async fn list_inbound_sources(ledger_id: i64) -> Result<Vec<InboundSourceDto>, ServerFnError> {
     let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
     let user = crate::server::auth::require_user(pool)
