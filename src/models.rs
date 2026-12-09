@@ -16,6 +16,18 @@ pub struct UserInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdminUserDto {
+    pub id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub timezone: String,
+    pub is_admin: bool,
+    pub ledger_count: i64,
+    pub active_sessions: i64,
+    pub created_at_local: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LedgerInfo {
     pub id: i64,
     pub name: String,

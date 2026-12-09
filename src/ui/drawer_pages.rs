@@ -2,8 +2,8 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto, TagDto, UpdateCategoryInput,
-    UserInfo, APP_VERSION,
+    AdminUserDto, ApiTokenDto, CategoryDto, CreateCategoryInput, CreatedApiTokenDto, TagDto,
+    UpdateCategoryInput, UserInfo, APP_VERSION,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 use crate::ui::ThemeMode;
@@ -589,7 +589,12 @@ pub fn SettingsPageView(
     rsx! {
         div { class: "card",
             h3 { style: "margin:0 0 8px;font-size:16px;", "账号信息" }
-            div { style: "font-size:14px;margin-bottom:4px;", "当前用户：{user.display_name}（@{user.username}）" }
+            div { style: "font-size:14px;margin-bottom:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;",
+                span { "当前用户：{user.display_name}（@{user.username}）" }
+                if user.is_admin {
+                    span { class: "badge", style: "background:rgba(37,99,235,0.12);color:var(--primary);", "管理员" }
+                }
+            }
             div { style: "font-size:13px;color:var(--text-muted);margin-bottom:14px;",
                 "时区：{user.timezone} · 版本：v{APP_VERSION}"
             }
@@ -700,6 +705,331 @@ pub fn SettingsPageView(
                                                 });
                                             },
                                             "吊销"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn AdminUsersView(current_user_id: i64) -> Element {
+    let mut users = use_signal(Vec::<AdminUserDto>::new);
+    let mut loading = use_signal(|| true);
+    let mut nonce = use_signal(|| 0u64);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut ok_msg = use_signal(|| Option::<String>::None);
+
+    // Create user form state
+    let mut show_create = use_signal(|| false);
+    let mut new_username = use_signal(String::new);
+    let mut new_display_name = use_signal(String::new);
+    let mut new_password = use_signal(String::new);
+    let mut new_is_admin = use_signal(|| false);
+    let mut creating = use_signal(|| false);
+
+    // Inline password reset & delete confirmation state
+    let mut reset_target_id = use_signal(|| Option::<i64>::None);
+    let mut reset_password = use_signal(String::new);
+    let mut confirm_delete_id = use_signal(|| Option::<i64>::None);
+
+    use_effect(move || {
+        let _n = nonce();
+        loading.set(true);
+        spawn(async move {
+            match api::admin_list_users().await {
+                Ok(list) => {
+                    users.set(list);
+                }
+                Err(e) => {
+                    err_msg.set(Some(e.to_string()));
+                }
+            }
+            loading.set(false);
+        });
+    });
+
+    let on_create_user = move |ev: FormEvent| {
+        ev.prevent_default();
+        err_msg.set(None);
+        ok_msg.set(None);
+        creating.set(true);
+        let u = new_username();
+        let d = new_display_name();
+        let p = new_password();
+        let adm = new_is_admin();
+        spawn(async move {
+            match api::admin_create_user(u, d, p, adm).await {
+                Ok(created) => {
+                    new_username.set(String::new());
+                    new_display_name.set(String::new());
+                    new_password.set(String::new());
+                    new_is_admin.set(false);
+                    show_create.set(false);
+                    ok_msg.set(Some(format!("已创建账号「{}」（@{}）", created.display_name, created.username)));
+                    nonce.set(nonce() + 1);
+                }
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+            creating.set(false);
+        });
+    };
+
+    let list = users();
+    let total_count = list.len();
+    let admin_count = list.iter().filter(|u| u.is_admin).count();
+
+    rsx! {
+        // Overview + Create Account card
+        div { class: "card",
+            div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;",
+                div {
+                    h3 { style: "margin:0;font-size:16px;", "账号概览" }
+                    div { style: "font-size:12px;color:var(--text-muted);margin-top:2px;",
+                        "共 {total_count} 个账号 · {admin_count} 位管理员"
+                    }
+                }
+                button {
+                    class: if show_create() { "btn btn-secondary" } else { "btn btn-primary" },
+                    style: "padding:8px 12px;font-size:13px;",
+                    onclick: move |_| {
+                        err_msg.set(None);
+                        ok_msg.set(None);
+                        show_create.set(!show_create());
+                    },
+                    Icon { name: if show_create() { "x" } else { "plus" }, size: 15 }
+                    if show_create() { "收起" } else { "新建账号" }
+                }
+            }
+
+            if let Some(err) = err_msg() {
+                div { class: "alert-error", style: "margin-top:10px;margin-bottom:0;", "{err}" }
+            }
+            if let Some(msg) = ok_msg() {
+                div { style: "margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:var(--income);font-size:13px;",
+                    "{msg}"
+                }
+            }
+
+            if show_create() {
+                form { onsubmit: on_create_user, style: "margin-top:14px;padding-top:14px;border-top:1px solid var(--border);",
+                    div { class: "form-group",
+                        label { class: "form-label", "用户名（用于登录，至少 2 位）" }
+                        input {
+                            class: "input",
+                            placeholder: "例如：alice",
+                            value: "{new_username}",
+                            oninput: move |e| new_username.set(e.value()),
+                            required: true,
+                        }
+                    }
+                    div { class: "form-group",
+                        label { class: "form-label", "显示名称（可选）" }
+                        input {
+                            class: "input",
+                            placeholder: "留空默认同用户名",
+                            value: "{new_display_name}",
+                            oninput: move |e| new_display_name.set(e.value()),
+                        }
+                    }
+                    div { class: "form-group",
+                        label { class: "form-label", "初始密码（至少 6 位）" }
+                        input {
+                            class: "input",
+                            r#type: "password",
+                            placeholder: "至少 6 位密码",
+                            value: "{new_password}",
+                            oninput: move |e| new_password.set(e.value()),
+                            required: true,
+                        }
+                    }
+                    label { style: "display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:14px;cursor:pointer;",
+                        input {
+                            r#type: "checkbox",
+                            checked: new_is_admin(),
+                            onchange: move |e| new_is_admin.set(e.checked()),
+                        }
+                        "授予管理员权限"
+                    }
+                    button {
+                        class: "btn btn-primary btn-block",
+                        r#type: "submit",
+                        disabled: creating(),
+                        if creating() { "创建中..." } else { "确认创建账号" }
+                    }
+                }
+            }
+        }
+
+        // User list card
+        div { class: "card",
+            h3 { style: "margin:0 0 10px;font-size:16px;", "用户列表" }
+            if loading() && list.is_empty() {
+                div { class: "empty-state", "正在加载账号列表..." }
+            } else if list.is_empty() {
+                div { class: "empty-state", "暂无账号" }
+            } else {
+                div { style: "display:flex;flex-direction:column;gap:10px;",
+                    for u in list {
+                        {
+                            let uid = u.id;
+                            let is_self = uid == current_user_id;
+                            let is_admin = u.is_admin;
+                            let uname = u.username.clone();
+                            let dname = u.display_name.clone();
+                            let uname_for_del = u.username.clone();
+                            let uname_for_reset = u.username.clone();
+                            let dname_for_role = u.display_name.clone();
+                            let is_resetting = reset_target_id() == Some(uid);
+                            let is_confirm_del = confirm_delete_id() == Some(uid);
+
+                            rsx! {
+                                div {
+                                    key: "{uid}",
+                                    style: "padding:12px;border-radius:12px;background:var(--surface-muted);border:1px solid var(--border);",
+                                    div { style: "display:flex;align-items:flex-start;justify-content:space-between;gap:8px;",
+                                        div { style: "min-width:0;flex:1;",
+                                            div { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:14px;font-weight:700;",
+                                                span { "{dname}" }
+                                                span { style: "font-weight:400;color:var(--text-muted);font-size:12px;", "@{uname}" }
+                                                if is_admin {
+                                                    span { class: "badge", style: "background:rgba(37,99,235,0.12);color:var(--primary);", "管理员" }
+                                                }
+                                                if is_self {
+                                                    span { class: "badge", style: "background:rgba(16,185,129,0.12);color:var(--income);", "当前" }
+                                                }
+                                            }
+                                            div { class: "tx-sub", style: "margin-top:4px;",
+                                                "{u.ledger_count} 个账本 · {u.active_sessions} 个在线会话 · 创建于 {u.created_at_local}"
+                                            }
+                                        }
+                                    }
+
+                                    // Action buttons row
+                                    div { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px;",
+                                        button {
+                                            class: "icon-btn",
+                                            style: "font-size:12px;padding:5px 10px;",
+                                            onclick: move |_| {
+                                                err_msg.set(None);
+                                                ok_msg.set(None);
+                                                confirm_delete_id.set(None);
+                                                if reset_target_id() == Some(uid) {
+                                                    reset_target_id.set(None);
+                                                    reset_password.set(String::new());
+                                                } else {
+                                                    reset_target_id.set(Some(uid));
+                                                    reset_password.set(String::new());
+                                                }
+                                            },
+                                            if is_resetting { "取消重置" } else { "重置密码" }
+                                        }
+
+                                        if !is_self {
+                                            button {
+                                                class: "icon-btn",
+                                                style: "font-size:12px;padding:5px 10px;",
+                                                onclick: move |_| {
+                                                    err_msg.set(None);
+                                                    ok_msg.set(None);
+                                                    let next_admin = !is_admin;
+                                                    let label_name = dname_for_role.clone();
+                                                    spawn(async move {
+                                                        match api::admin_set_user_role(uid, next_admin).await {
+                                                            Ok(()) => {
+                                                                ok_msg.set(Some(if next_admin {
+                                                                    format!("已将「{}」设为管理员", label_name)
+                                                                } else {
+                                                                    format!("已取消「{}」的管理员权限", label_name)
+                                                                }));
+                                                                nonce.set(nonce() + 1);
+                                                            }
+                                                            Err(e) => err_msg.set(Some(e.to_string())),
+                                                        }
+                                                    });
+                                                },
+                                                if is_admin { "取消管理员" } else { "设为管理员" }
+                                            }
+
+                                            if is_confirm_del {
+                                                button {
+                                                    class: "btn btn-danger",
+                                                    style: "font-size:12px;padding:5px 10px;",
+                                                    onclick: move |_| {
+                                                        err_msg.set(None);
+                                                        ok_msg.set(None);
+                                                        let del_name = uname_for_del.clone();
+                                                        spawn(async move {
+                                                            match api::admin_delete_user(uid).await {
+                                                                Ok(()) => {
+                                                                    confirm_delete_id.set(None);
+                                                                    ok_msg.set(Some(format!("已删除账号 @{}", del_name)));
+                                                                    nonce.set(nonce() + 1);
+                                                                }
+                                                                Err(e) => err_msg.set(Some(e.to_string())),
+                                                            }
+                                                        });
+                                                    },
+                                                    "确认删除"
+                                                }
+                                                button {
+                                                    class: "icon-btn",
+                                                    style: "font-size:12px;padding:5px 10px;",
+                                                    onclick: move |_| confirm_delete_id.set(None),
+                                                    "取消"
+                                                }
+                                            } else {
+                                                button {
+                                                    class: "icon-btn",
+                                                    style: "font-size:12px;padding:5px 10px;color:var(--expense);",
+                                                    onclick: move |_| {
+                                                        reset_target_id.set(None);
+                                                        confirm_delete_id.set(Some(uid));
+                                                    },
+                                                    "删除"
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Inline password reset form
+                                    if is_resetting {
+                                        div { style: "display:flex;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);",
+                                            input {
+                                                class: "input",
+                                                style: "flex:1;",
+                                                r#type: "password",
+                                                placeholder: "输入新密码（至少 6 位）",
+                                                value: "{reset_password}",
+                                                oninput: move |e| reset_password.set(e.value()),
+                                            }
+                                            button {
+                                                class: "btn btn-primary",
+                                                style: "padding:8px 14px;font-size:13px;white-space:nowrap;",
+                                                onclick: move |_| {
+                                                    err_msg.set(None);
+                                                    ok_msg.set(None);
+                                                    let pwd = reset_password();
+                                                    let target_u = uname_for_reset.clone();
+                                                    spawn(async move {
+                                                        match api::admin_reset_user_password(uid, pwd).await {
+                                                            Ok(()) => {
+                                                                reset_target_id.set(None);
+                                                                reset_password.set(String::new());
+                                                                ok_msg.set(Some(format!("已重置 @{} 的密码，旧会话已失效", target_u)));
+                                                                nonce.set(nonce() + 1);
+                                                            }
+                                                            Err(e) => err_msg.set(Some(e.to_string())),
+                                                        }
+                                                    });
+                                                },
+                                                "保存密码"
+                                            }
                                         }
                                     }
                                 }

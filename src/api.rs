@@ -1,11 +1,12 @@
 use dioxus::prelude::*;
 
 use crate::models::{
-    AccountDetailDto, AccountDto, ApiTokenDto, CategoryDto, CompleteOutlookSourceInput,
-    CreateAccountInput, CreateCategoryInput, CreateImapSourceInput, CreateParseRuleInput,
-    CreatedApiTokenDto, InboundSourceDto, LlmConfigDto, MonthlySummaryDto, OutlookDeviceAuthDto,
-    ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto,
-    SyncReportDto, TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo,
+    AccountDetailDto, AccountDto, AdminUserDto, ApiTokenDto, CategoryDto,
+    CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
+    CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LlmConfigDto, MonthlySummaryDto,
+    OutlookDeviceAuthDto, ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput,
+    StatsOverviewDto, SyncReportDto, TagDto, TransactionDto, UpdateAccountInput,
+    UpdateCategoryInput, UserInfo,
 };
 
 #[server]
@@ -672,4 +673,275 @@ pub async fn save_llm_config(input: SaveLlmConfigInput) -> Result<(), ServerFnEr
     crate::server::llm::save_llm_config(pool, &user, input)
         .await
         .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn admin_list_users() -> Result<Vec<AdminUserDto>, ServerFnError> {
+    use sqlx::Row;
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let admin = crate::server::auth::require_admin(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            u.id,
+            u.username,
+            u.display_name,
+            u.timezone,
+            u.is_admin,
+            u.created_at,
+            (SELECT COUNT(1) FROM ledger_members lm WHERE lm.user_id = u.id) AS ledger_count,
+            (SELECT COUNT(1) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS active_sessions
+        FROM users u
+        ORDER BY u.is_admin DESC, u.id ASC
+        "#,
+    )
+    .bind(&now)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ServerFnError::new(format!("查询用户列表失败: {}", e)))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let created_utc: String = r.get("created_at");
+            let (created_local, _) =
+                crate::server::auth::utc_rfc3339_to_local_parts(&created_utc, &admin.timezone);
+            AdminUserDto {
+                id: r.get("id"),
+                username: r.get("username"),
+                display_name: r.get("display_name"),
+                timezone: r.get("timezone"),
+                is_admin: r.get::<i64, _>("is_admin") != 0,
+                ledger_count: r.get("ledger_count"),
+                active_sessions: r.get("active_sessions"),
+                created_at_local: created_local,
+            }
+        })
+        .collect())
+}
+
+#[server]
+pub async fn admin_create_user(
+    username: String,
+    display_name: String,
+    password: String,
+    is_admin: bool,
+) -> Result<AdminUserDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let admin = crate::server::auth::require_admin(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    let username = username.trim().to_lowercase();
+    let display_name = if display_name.trim().is_empty() {
+        username.clone()
+    } else {
+        display_name.trim().to_string()
+    };
+
+    if username.len() < 2 {
+        return Err(ServerFnError::new("用户名至少需要 2 个字符"));
+    }
+    if password.len() < 6 {
+        return Err(ServerFnError::new("密码至少需要 6 位"));
+    }
+
+    let password_hash =
+        crate::server::auth::hash_password(&password).map_err(ServerFnError::new)?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let res = sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash, timezone, is_admin, created_at, updated_at) VALUES (?, ?, ?, 'Asia/Shanghai', ?, ?, ?)",
+    )
+    .bind(&username)
+    .bind(&display_name)
+    .bind(&password_hash)
+    .bind(if is_admin { 1i64 } else { 0i64 })
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| ServerFnError::new("用户名已存在或创建失败"))?;
+
+    let user_id = res.last_insert_rowid();
+    crate::server::auth::seed_default_ledger_for_user(pool, user_id)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    let (created_local, _) =
+        crate::server::auth::utc_rfc3339_to_local_parts(&now, &admin.timezone);
+    Ok(AdminUserDto {
+        id: user_id,
+        username,
+        display_name,
+        timezone: "Asia/Shanghai".to_string(),
+        is_admin,
+        ledger_count: 1,
+        active_sessions: 0,
+        created_at_local: created_local,
+    })
+}
+
+#[server]
+pub async fn admin_reset_user_password(
+    user_id: i64,
+    new_password: String,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let _admin = crate::server::auth::require_admin(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    if new_password.len() < 6 {
+        return Err(ServerFnError::new("新密码至少需要 6 位"));
+    }
+
+    let password_hash =
+        crate::server::auth::hash_password(&new_password).map_err(ServerFnError::new)?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ServerFnError::new(format!("开启事务失败: {}", e)))?;
+
+    let updated = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .bind(&password_hash)
+        .bind(&now)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("重置密码失败: {}", e)))?;
+
+    if updated.rows_affected() == 0 {
+        return Err(ServerFnError::new("目标用户不存在"));
+    }
+
+    // Revoke existing sessions so the user must sign in with the new password
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("清理会话失败: {}", e)))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| ServerFnError::new(format!("提交事务失败: {}", e)))?;
+
+    Ok(())
+}
+
+#[server]
+pub async fn admin_set_user_role(user_id: i64, is_admin: bool) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let admin = crate::server::auth::require_admin(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    if user_id == admin.id && !is_admin {
+        return Err(ServerFnError::new("不能取消当前登录账号的管理员权限"));
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let updated = sqlx::query("UPDATE users SET is_admin = ?, updated_at = ? WHERE id = ?")
+        .bind(if is_admin { 1i64 } else { 0i64 })
+        .bind(&now)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(|e| ServerFnError::new(format!("更新角色失败: {}", e)))?;
+
+    if updated.rows_affected() == 0 {
+        return Err(ServerFnError::new("目标用户不存在"));
+    }
+
+    Ok(())
+}
+
+#[server]
+pub async fn admin_delete_user(user_id: i64) -> Result<(), ServerFnError> {
+    use sqlx::Row;
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let admin = crate::server::auth::require_admin(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    if user_id == admin.id {
+        return Err(ServerFnError::new("不能删除当前登录的管理员账号"));
+    }
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ServerFnError::new(format!("开启事务失败: {}", e)))?;
+
+    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("查询用户失败: {}", e)))?;
+
+    if exists.is_none() {
+        return Err(ServerFnError::new("目标用户不存在"));
+    }
+
+    // Handle ledgers created by this user (created_by_user_id is ON DELETE RESTRICT):
+    // transfer shared ledgers to the operating admin, delete solo ledgers.
+    let owned_ledgers = sqlx::query("SELECT id FROM ledgers WHERE created_by_user_id = ?")
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("查询用户账本失败: {}", e)))?;
+
+    for row in owned_ledgers {
+        let ledger_id: i64 = row.get("id");
+        let other_members: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1) FROM ledger_members WHERE ledger_id = ? AND user_id != ?",
+        )
+        .bind(ledger_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("检查账本成员失败: {}", e)))?;
+
+        if other_members > 0 {
+            sqlx::query("UPDATE ledgers SET created_by_user_id = ? WHERE id = ?")
+                .bind(admin.id)
+                .bind(ledger_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ServerFnError::new(format!("转移共享账本失败: {}", e)))?;
+        } else {
+            sqlx::query("DELETE FROM ledgers WHERE id = ?")
+                .bind(ledger_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ServerFnError::new(format!("删除用户账本失败: {}", e)))?;
+        }
+    }
+
+    // Reassign any remaining transactions in shared ledgers to the operating admin (ON DELETE RESTRICT)
+    sqlx::query("UPDATE transactions SET created_by_user_id = ? WHERE created_by_user_id = ?")
+        .bind(admin.id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("更新共享账本流水归属失败: {}", e)))?;
+
+    // Delete user (cascades sessions, api_tokens, inbound_sources, ledger_members)
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(format!("删除用户失败: {}", e)))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| ServerFnError::new(format!("提交删除事务失败: {}", e)))?;
+
+    Ok(())
 }

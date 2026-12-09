@@ -218,6 +218,14 @@ pub async fn require_user(pool: &SqlitePool) -> Result<UserInfo, String> {
         .ok_or_else(|| "请先登录".to_string())
 }
 
+pub async fn require_admin(pool: &SqlitePool) -> Result<UserInfo, String> {
+    let user = require_user(pool).await?;
+    if !user.is_admin {
+        return Err("需要管理员权限".to_string());
+    }
+    Ok(user)
+}
+
 pub async fn seed_default_ledger_for_user(pool: &SqlitePool, user_id: i64) -> Result<i64, String> {
     let now = Utc::now().to_rfc3339();
     let res = sqlx::query(

@@ -18,7 +18,7 @@ use crate::ui::accounts::{
     QuickRepaymentSheet,
 };
 use crate::ui::auto_ledger::AutoLedgerView;
-use crate::ui::drawer_pages::{CategoriesAndTagsView, SettingsPageView};
+use crate::ui::drawer_pages::{AdminUsersView, CategoriesAndTagsView, SettingsPageView};
 use crate::ui::editor::{RefundSheet, TransactionEditorView};
 use crate::ui::home::{format_money_or_mask, TransactionListView};
 use crate::ui::icons::Icon;
@@ -41,6 +41,7 @@ enum DrawerView {
     Pending,
     Categories,
     Settings,
+    AdminUsers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -383,6 +384,7 @@ fn MainWorkspace(
             DrawerView::Pending => "自动记账 · 待核对".to_string(),
             DrawerView::Categories => "分类与标签管理".to_string(),
             DrawerView::Settings => "系统设置".to_string(),
+            DrawerView::AdminUsers => "管理员 · 账号管理".to_string(),
             DrawerView::None => match active_tab() {
                 MainTab::Home => "日常账本".to_string(),
                 MainTab::Accounts => "账户".to_string(),
@@ -506,6 +508,11 @@ fn MainWorkspace(
                         theme,
                         on_toggle_theme: move |_| on_toggle_theme.call(()),
                         on_logout: move |_| on_logout.call(()),
+                    }
+                },
+                DrawerView::AdminUsers => rsx! {
+                    AdminUsersView {
+                        current_user_id: user.id,
                     }
                 },
                 DrawerView::None => match active_tab() {
@@ -697,6 +704,20 @@ fn MainWorkspace(
                         span { style: "display:inline-flex;align-items:center;gap:10px;",
                             Icon { name: theme.icon_name(), size: 17 }
                             "{theme.label()}"
+                        }
+                    }
+                    if user.is_admin {
+                        button {
+                            class: "drawer-item",
+                            onclick: move |_| {
+                                drawer_open.set(false);
+                                drawer_view.set(DrawerView::AdminUsers);
+                            },
+                            span { style: "display:inline-flex;align-items:center;gap:10px;",
+                                Icon { name: "users", size: 17 }
+                                "账号管理"
+                            }
+                            span { class: "badge", style: "background:rgba(37,99,235,0.12);color:var(--primary);", "管理员" }
                         }
                     }
                     button {
