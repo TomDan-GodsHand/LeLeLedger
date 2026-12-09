@@ -1,4 +1,5 @@
 mod accounts;
+mod auto_ledger;
 mod drawer_pages;
 mod editor;
 mod home;
@@ -15,7 +16,8 @@ use crate::models::{
 use crate::ui::accounts::{
     AccountDetailView, AccountEditorSheet, AccountsGroupedView, AddAccountSheet,
 };
-use crate::ui::drawer_pages::{CategoriesAndTagsView, PendingInboxView, SettingsPageView};
+use crate::ui::auto_ledger::AutoLedgerView;
+use crate::ui::drawer_pages::{CategoriesAndTagsView, SettingsPageView};
 use crate::ui::editor::{RefundSheet, TransactionEditorView};
 use crate::ui::home::{format_money_or_mask, TransactionListView};
 use crate::ui::icons::Icon;
@@ -466,10 +468,12 @@ fn MainWorkspace(
         main { class: "container",
             match drawer_view() {
                 DrawerView::Pending => rsx! {
-                    PendingInboxView {
+                    AutoLedgerView {
                         ledger_id: active_ledger_id(),
                         pending_txs: pending_txs(),
-                        on_edit: move |tx: TransactionDto| {
+                        accounts: accounts(),
+                        categories: categories(),
+                        on_edit_tx: move |tx: TransactionDto| {
                             editing_tx.set(Some(tx));
                             preset_account_id.set(None);
                             show_tx_sheet.set(true);

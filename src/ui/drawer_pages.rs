@@ -1,81 +1,9 @@
 use dioxus::prelude::*;
 
 use crate::api;
-use crate::models::{
-    format_cents, tx_type_label, CategoryDto, CreateCategoryInput, TagDto, TransactionDto,
-    UserInfo, APP_VERSION,
-};
+use crate::models::{CategoryDto, CreateCategoryInput, TagDto, UserInfo, APP_VERSION};
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 use crate::ui::ThemeMode;
-
-#[component]
-pub fn PendingInboxView(
-    ledger_id: i64,
-    pending_txs: Vec<TransactionDto>,
-    on_edit: EventHandler<TransactionDto>,
-    on_changed: EventHandler<()>,
-) -> Element {
-    rsx! {
-        div { class: "card",
-            h3 { style: "margin:0 0 6px;font-size:16px;display:flex;align-items:center;gap:8px;",
-                Icon { name: "bot", size: 18, color: "var(--primary)".to_string() }
-                "自动记账 · 待核对"
-            }
-            p { style: "margin:0;font-size:13px;color:var(--text-muted);",
-                "来自 IMAP 邮箱与自动规则解析的账单将汇总于此，确认后计入本月净支出与账户余额。"
-            }
-        }
-
-        if pending_txs.is_empty() {
-            div { class: "card empty-state",
-                div { style: "display:flex;justify-content:center;margin-bottom:8px;color:var(--income);",
-                    Icon { name: "check", size: 30 }
-                }
-                div { "所有账单都已核对完成" }
-            }
-        } else {
-            for tx in pending_txs {
-                {
-                    let tx_edit = tx.clone();
-                    let tx_id = tx.id;
-                    rsx! {
-                        div { class: "card", key: "{tx.id}",
-                            div { style: "display:flex;justify-content:space-between;align-items:center;",
-                                div {
-                                    div { style: "font-weight:700;font-size:15px;",
-                                        if tx.merchant.is_empty() { "{tx_type_label(&tx.tx_type)}" } else { "{tx.merchant}" }
-                                    }
-                                    div { style: "font-size:12px;color:var(--text-muted);margin-top:3px;",
-                                        "{tx.occurred_local} · {tx.account_name.as_deref().unwrap_or(\"未匹配账户\")}"
-                                    }
-                                }
-                                div { class: "tx-amount amt-expense", "¥{format_cents(tx.amount_cents)}" }
-                            }
-                            if !tx.note.is_empty() {
-                                div { style: "font-size:13px;color:var(--text-muted);margin-top:8px;", "{tx.note}" }
-                            }
-                            div { class: "btn-row",
-                                button {
-                                    class: "btn btn-primary",
-                                    style: "flex:1;",
-                                    onclick: move |_| {
-                                        spawn(async move {
-                                            if api::confirm_transaction(ledger_id, tx_id).await.is_ok() {
-                                                on_changed.call(());
-                                            }
-                                        });
-                                    },
-                                    "确认入账"
-                                }
-                                button { class: "btn btn-secondary", onclick: move |_| on_edit.call(tx_edit.clone()), "编辑" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 #[component]
 pub fn CategoriesAndTagsView(

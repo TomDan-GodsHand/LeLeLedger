@@ -2,8 +2,9 @@ use dioxus::prelude::*;
 
 use crate::models::{
     AccountDetailDto, AccountDto, CategoryDto, CreateAccountInput, CreateCategoryInput,
-    MonthlySummaryDto, SaveTransactionInput, StatsOverviewDto, TagDto, TransactionDto,
-    UpdateAccountInput, UserInfo,
+    CreateImapSourceInput, CreateParseRuleInput, InboundSourceDto, MonthlySummaryDto, ParseRuleDto,
+    ParsedPreviewDto, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
+    TransactionDto, UpdateAccountInput, UserInfo,
 };
 
 #[server]
@@ -381,4 +382,152 @@ pub async fn delete_transaction(ledger_id: i64, tx_id: i64) -> Result<(), Server
     crate::server::ledger::delete_transaction(pool, &user, ledger_id, tx_id)
         .await
         .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_inbound_sources(ledger_id: i64) -> Result<Vec<InboundSourceDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::list_inbound_sources(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_imap_source(input: CreateImapSourceInput) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::create_imap_source(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn toggle_inbound_source(
+    ledger_id: i64,
+    source_id: i64,
+    enabled: bool,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::toggle_inbound_source(pool, &user, ledger_id, source_id, enabled)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_inbound_source(ledger_id: i64, source_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::delete_inbound_source(pool, &user, ledger_id, source_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn sync_imap_source_now(
+    ledger_id: i64,
+    source_id: i64,
+) -> Result<SyncReportDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::sync_imap_source_now(pool, &user, ledger_id, source_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_parse_rules(ledger_id: i64) -> Result<Vec<ParseRuleDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::list_parse_rules(pool, &user, ledger_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn create_parse_rule(input: CreateParseRuleInput) -> Result<i64, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::create_parse_rule(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn delete_parse_rule(ledger_id: i64, rule_id: i64) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::delete_parse_rule(pool, &user, ledger_id, rule_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn preview_parse_text(
+    ledger_id: i64,
+    sender: String,
+    subject: String,
+    body: String,
+) -> Result<ParsedPreviewDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::parser::preview_parse_message(pool, &user, ledger_id, &sender, &subject, &body)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn ingest_test_message(
+    ledger_id: i64,
+    sender: String,
+    subject: String,
+    body: String,
+) -> Result<String, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    let msg = crate::server::parser::InboundMessage {
+        source_id: None,
+        ledger_id,
+        external_id: None,
+        sender,
+        subject,
+        body_text: body,
+        received_at_utc: chrono::Utc::now(),
+        source_kind: "email".to_string(),
+    };
+    match crate::server::parser::ingest_inbound_message(pool, &user, msg)
+        .await
+        .map_err(ServerFnError::new)?
+    {
+        crate::server::parser::IngestOutcome::CreatedTransaction(id) => {
+            Ok(format!("已成功解析并生成待核对流水 #{}", id))
+        }
+        crate::server::parser::IngestOutcome::DuplicateRawMessage => {
+            Ok("该内容已导入过（命中内容哈希去重）".to_string())
+        }
+        crate::server::parser::IngestOutcome::IgnoredNonBill => {
+            Err(ServerFnError::new("未识别到有效账单金额，已忽略"))
+        }
+    }
 }

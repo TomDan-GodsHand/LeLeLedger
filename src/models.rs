@@ -199,6 +199,91 @@ pub struct AccountDetailDto {
     pub entries: Vec<AccountTxEntryDto>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InboundSourceDto {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub kind: String,
+    pub name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub username: String,
+    pub folder: String,
+    pub is_enabled: bool,
+    pub last_synced_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateImapSourceInput {
+    pub ledger_id: i64,
+    pub name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub username: String,
+    pub password: String,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParseRuleDto {
+    pub id: i64,
+    pub ledger_id: i64,
+    pub name: String,
+    pub priority: i64,
+    pub sender_pattern: Option<String>,
+    pub subject_pattern: Option<String>,
+    pub body_pattern: Option<String>,
+    pub tx_type: String,
+    pub account_id: Option<i64>,
+    pub account_name: Option<String>,
+    pub category_id: Option<i64>,
+    pub category_name: Option<String>,
+    pub auto_confirm: bool,
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateParseRuleInput {
+    pub ledger_id: i64,
+    pub name: String,
+    pub priority: i64,
+    pub sender_pattern: Option<String>,
+    pub subject_pattern: Option<String>,
+    pub body_pattern: Option<String>,
+    pub tx_type: String,
+    pub account_id: Option<i64>,
+    pub category_id: Option<i64>,
+    pub auto_confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParsedPreviewDto {
+    pub matched: bool,
+    pub matched_rule: String,
+    pub tx_type: String,
+    pub amount_cents: i64,
+    pub last4: Option<String>,
+    pub matched_account_id: Option<i64>,
+    pub matched_account_name: Option<String>,
+    pub matched_category_id: Option<i64>,
+    pub matched_category_name: Option<String>,
+    pub merchant: String,
+    pub occurred_local: String,
+    pub suggested_tags: Vec<String>,
+    pub auto_confirm: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SyncReportDto {
+    pub fetched: i64,
+    pub created_transactions: i64,
+    pub skipped_duplicates: i64,
+    pub ignored_non_bill: i64,
+    pub errors: Vec<String>,
+}
+
 /// Format integer cents as display string, e.g. 12345 -> "123.45", -50 -> "-0.50".
 pub fn format_cents(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };

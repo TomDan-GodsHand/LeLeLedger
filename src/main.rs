@@ -32,9 +32,10 @@ fn main() {
         }
 
         dioxus::serve(|| async move {
-            server::db::init_global_db()
+            let pool = server::db::init_global_db()
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
+            server::imap_sync::spawn_background_imap_worker(pool);
 
             let dioxus_router = dioxus::server::router(ui::App);
             let api_router = dioxus::server::axum::Router::new().route(
