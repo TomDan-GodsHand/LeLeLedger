@@ -759,8 +759,17 @@ async fn api_inbound_webhook(
         source_kind: "webhook".to_string(),
     };
     match ingest_inbound_message(pool, &principal.user, msg).await {
-        Ok(IngestOutcome::CreatedTransaction(id)) => {
-            no_store_json(StatusCode::CREATED, json!({ "status": "created", "transaction_id": id }))
+        Ok(IngestOutcome::CreatedTransactions(ids)) => {
+            let first_id = ids.first().copied();
+            no_store_json(
+                StatusCode::CREATED,
+                json!({
+                    "status": "created",
+                    "transaction_id": first_id,
+                    "transaction_ids": ids,
+                    "count": ids.len(),
+                }),
+            )
         }
         Ok(IngestOutcome::DuplicateRawMessage) => {
             no_store_json(StatusCode::OK, json!({ "status": "duplicate_skipped" }))

@@ -941,9 +941,11 @@ async fn handle_mcp(headers: HeaderMap, Json(req): Json<JsonRpcRequest>) -> Resp
                         source_kind: "webhook".to_string(),
                     };
                     match ingest_inbound_message(pool, &principal.user, msg).await {
-                        Ok(IngestOutcome::CreatedTransaction(tx_id)) => tool_text_result(json!({
+                        Ok(IngestOutcome::CreatedTransactions(ids)) => tool_text_result(json!({
                             "status": "created",
-                            "transaction_id": tx_id
+                            "transaction_id": ids.first().copied(),
+                            "transaction_ids": ids,
+                            "count": ids.len(),
                         })),
                         Ok(IngestOutcome::DuplicateRawMessage) => {
                             tool_text_result(json!({ "status": "duplicate_skipped" }))

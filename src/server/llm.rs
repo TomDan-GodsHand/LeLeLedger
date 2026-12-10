@@ -101,8 +101,7 @@ pub async fn save_llm_config(
 }
 
 #[derive(Debug, Deserialize)]
-struct LlmExtractedJson {
-    is_bill: bool,
+struct LlmTxItem {
     tx_type: Option<String>,
     amount_yuan: Option<Value>,
     last4: Option<String>,
@@ -110,6 +109,22 @@ struct LlmExtractedJson {
     category_hint: Option<String>,
     tags: Option<Vec<String>>,
     occurred_local: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmExtractedJson {
+    is_bill: bool,
+    #[serde(default)]
+    transactions: Vec<LlmTxItem>,
+    tx_type: Option<String>,
+    amount_yuan: Option<Value>,
+    last4: Option<String>,
+    merchant: Option<String>,
+    category_hint: Option<String>,
+    tags: Option<Vec<String>>,
+    occurred_local: Option<String>,
+    note: Option<String>,
 }
 
 fn strip_code_fences(raw: &str) -> &str {
@@ -123,21 +138,13 @@ fn strip_code_fences(raw: &str) -> &str {
     }
 }
 
-pub fn parse_llm_json_payload(
-    content: &str,
+fn convert_llm_item(
+    item: LlmTxItem,
     model_name: &str,
     received_at_utc: DateTime<Utc>,
     tz_str: &str,
 ) -> Result<Option<ParsedBill>, String> {
-    let cleaned = strip_code_fences(content);
-    let parsed: LlmExtractedJson =
-        serde_json::from_str(cleaned).map_err(|e| format!("LLM 返回非有效 JSON: {e}"))?;
-
-    if !parsed.is_bill {
-        return Ok(None);
-    }
-
-    let amount_str = match parsed.amount_yuan {
+    let amount_str = match item.amount_yuan {
         Some(Value::String(s)) => s,
         Some(Value::Number(n)) => n.to_string(),
         _ => return Err("LLM 响应缺少有效 amount_yuan".to_string()),
@@ -148,14 +155,14 @@ pub fn parse_llm_json_payload(
         return Ok(None);
     }
 
-    let tx_type = match parsed.tx_type.as_deref().unwrap_or("expense") {
+    let tx_type = match item.tx_type.as_deref().unwrap_or("expense") {
         "expense" | "income" | "transfer" | "refund" => {
-            parsed.tx_type.unwrap_or_else(|| "expense".to_string())
+            item.tx_type.unwrap_or_else(|| "expense".to_string())
         }
         _ => "expense".to_string(),
     };
 
-    let occurred_at_utc = parsed
+    let occurred_at_utc = item
         .occurred_local
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -164,30 +171,89 @@ pub fn parse_llm_json_payload(
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or(received_at_utc);
 
-    let last4 = parsed
+    let last4 = item
         .last4
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()));
+
+    let note = item
+        .note
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     Ok(Some(ParsedBill {
         matched_rule: format!("LLM 兜底解析 ({model_name})"),
         tx_type,
         amount_cents,
         last4,
-        merchant: parsed.merchant.unwrap_or_default().trim().to_string(),
+        merchant: item.merchant.unwrap_or_default().trim().to_string(),
         occurred_at_utc,
-        suggested_tags: parsed.tags.unwrap_or_default(),
-        suggested_category_hint: parsed
+        suggested_tags: item.tags.unwrap_or_default(),
+        suggested_category_hint: item
             .category_hint
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         forced_account_id: None,
         forced_category_id: None,
         auto_confirm: false,
+        note,
     }))
 }
 
-pub async fn extract_bill_with_llm(
+pub fn parse_llm_json_bills(
+    content: &str,
+    model_name: &str,
+    received_at_utc: DateTime<Utc>,
+    tz_str: &str,
+) -> Result<Vec<ParsedBill>, String> {
+    let cleaned = strip_code_fences(content);
+    let parsed: LlmExtractedJson =
+        serde_json::from_str(cleaned).map_err(|e| format!("LLM 返回非有效 JSON: {e}"))?;
+
+    if !parsed.is_bill {
+        return Ok(Vec::new());
+    }
+
+    if !parsed.transactions.is_empty() {
+        let mut out = Vec::new();
+        for item in parsed.transactions {
+            if let Ok(Some(bill)) = convert_llm_item(item, model_name, received_at_utc, tz_str) {
+                out.push(bill);
+            }
+        }
+        return Ok(out);
+    }
+
+    let single = LlmTxItem {
+        tx_type: parsed.tx_type,
+        amount_yuan: parsed.amount_yuan,
+        last4: parsed.last4,
+        merchant: parsed.merchant,
+        category_hint: parsed.category_hint,
+        tags: parsed.tags,
+        occurred_local: parsed.occurred_local,
+        note: parsed.note,
+    };
+    Ok(convert_llm_item(single, model_name, received_at_utc, tz_str)?
+        .into_iter()
+        .collect())
+}
+
+#[allow(dead_code)]
+pub fn parse_llm_json_payload(
+    content: &str,
+    model_name: &str,
+    received_at_utc: DateTime<Utc>,
+    tz_str: &str,
+) -> Result<Option<ParsedBill>, String> {
+    Ok(
+        parse_llm_json_bills(content, model_name, received_at_utc, tz_str)?
+            .into_iter()
+            .next(),
+    )
+}
+
+pub async fn extract_bills_with_llm(
     pool: &SqlitePool,
     ledger_id: i64,
     sender: &str,
@@ -195,7 +261,7 @@ pub async fn extract_bill_with_llm(
     body: &str,
     received_at_utc: DateTime<Utc>,
     tz_str: &str,
-) -> Result<Option<ParsedBill>, String> {
+) -> Result<Vec<ParsedBill>, String> {
     let row = sqlx::query(
         "SELECT is_enabled, base_url, model, api_key_encrypted FROM llm_configs WHERE ledger_id = ?",
     )
@@ -205,10 +271,10 @@ pub async fn extract_bill_with_llm(
     .map_err(|e| format!("读取 LLM 配置失败: {e}"))?;
 
     let Some(row) = row else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if row.get::<i64, _>("is_enabled") == 0 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let base_url: String = row.get("base_url");
@@ -221,24 +287,32 @@ pub async fn extract_bill_with_llm(
     };
 
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let system_prompt = r#"你是个人记账账单解析助手。请分析邮件或转发的短信/支付通知，判断是否是一笔真实动账记录，并严格只输出一个 JSON 对象，不要包含任何解释文字：
+    let system_prompt = r#"你是个人记账账单解析助手。请分析邮件或转发的短信/支付通知，判断是否包含真实动账记录，并严格只输出一个 JSON 对象，不要包含任何解释文字：
 {
   "is_bill": true或false,
-  "tx_type": "expense" | "income" | "transfer" | "refund",
-  "amount_yuan": "两位小数金额字符串，例如 \"35.50\"",
-  "last4": "4位卡号尾号或null",
-  "merchant": "商户或交易摘要",
-  "category_hint": "推荐中文分类，如 餐饮/交通/购物/话费/居住/工资/其他",
-  "tags": ["可选标签如 微信/支付宝"],
-  "occurred_local": "YYYY-MM-DD HH:MM 或 null"
+  "transactions": [
+    {
+      "tx_type": "expense" | "income" | "transfer" | "refund",
+      "amount_yuan": "两位小数正数金额字符串，例如 \"35.50\"",
+      "last4": "4位卡号尾号或null",
+      "merchant": "商户或交易摘要",
+      "category_hint": "推荐中文分类，如 餐饮/交通/购物/话费/居住/工资/其他",
+      "tags": ["可选标签如 微信/支付宝"],
+      "occurred_local": "YYYY-MM-DD HH:MM 或 null",
+      "note": "简短中文备注（不含网址）"
+    }
+  ]
 }
-规则：信用卡还款或账户互转请标为 "transfer"；退款/退货请标为 "refund"；营销广告、验证码、非动账通知请返回 {"is_bill": false}。"#;
+规则：
+1. 如果是单笔动账，transactions 放 1 条；如果是招行「每日信用管家」等汇总多笔消费的邮件，请把每笔消费/退款/还款明细分别拆成多条放入 transactions，严禁把信用额度、可用额度、消费总计、本期应还等汇总数字当作交易！
+2. 信用卡还款或账户互转请标为 "transfer"；退款/退货请标为 "refund"；营销广告、验证码、纯额度提醒或无明细的汇总邮件请返回 {"is_bill": false, "transactions": []}。"#;
 
+    let cleaned_body = crate::server::parser::clean_email_body(body);
     let user_content = format!(
         "发件人: {}\n标题: {}\n正文:\n{}",
         sender.trim(),
         subject.trim(),
-        body.trim().chars().take(1500).collect::<String>()
+        cleaned_body.chars().take(4000).collect::<String>()
     );
 
     let payload = json!({
@@ -281,7 +355,7 @@ pub async fn extract_bill_with_llm(
         .and_then(Value::as_str)
         .ok_or_else(|| "LLM 响应缺少 choices[0].message.content".to_string())?;
 
-    parse_llm_json_payload(content, &model, received_at_utc, tz_str)
+    parse_llm_json_bills(content, &model, received_at_utc, tz_str)
 }
 
 #[cfg(test)]

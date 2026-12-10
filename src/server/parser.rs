@@ -31,6 +31,55 @@ pub struct ParsedBill {
     pub forced_account_id: Option<i64>,
     pub forced_category_id: Option<i64>,
     pub auto_confirm: bool,
+    /// Optional per-transaction clean note (used when one email yields multiple transactions)
+    pub note: Option<String>,
+}
+
+/// Strip image URLs, Outlook SafeLinks, cid placeholders, and excessive whitespace
+/// from plain-text / HTML-stripped emails while preserving readable Chinese bill lines.
+pub fn clean_email_body(raw: &str) -> String {
+    let mut text = raw.replace("\r\n", "\n").replace('\r', "\n");
+
+    // Remove bracketed / angle-bracketed URLs and bare http(s) URLs (including Outlook SafeLinks)
+    let noise_patterns = [
+        r"\[https?://[^\]]*\]",
+        r"<https?://[^>]*>",
+        r"https?://[^\s\]<>]+",
+        r"(?i)\[(?:cid|image):[^\]]*\]",
+        r"(?i)mailto:[^\s\]<>]+",
+    ];
+    for pat in noise_patterns {
+        if let Ok(re) = Regex::new(pat) {
+            text = re.replace_all(&text, " ").into_owned();
+        }
+    }
+
+    // Remove empty brackets left behind after stripping URLs
+    if let Ok(re) = Regex::new(r"\[\s*\]|<\s*>") {
+        text = re.replace_all(&text, " ").into_owned();
+    }
+
+    let ws_re = Regex::new(r"[ \t\u{00A0}\u{3000}]+").ok();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let collapsed = match &ws_re {
+            Some(re) => re.replace_all(line, " ").trim().to_string(),
+            None => line.trim().to_string(),
+        };
+        if collapsed.is_empty() {
+            continue;
+        }
+        // Skip pure separator / punctuation lines (e.g. "----", "][", "| |")
+        if collapsed
+            .chars()
+            .all(|c| matches!(c, '-' | '_' | '=' | '*' | '|' | '[' | ']' | '<' | '>' | ' ' | '·' | '.'))
+        {
+            continue;
+        }
+        lines.push(collapsed);
+    }
+
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone)]
@@ -147,25 +196,304 @@ fn guess_category_hint(text: &str) -> Option<String> {
     None
 }
 
-/// Core pure parsing function (easy to unit-test without DB).
-pub fn parse_message_core(
+fn is_summary_bill_email(sender: &str, subject: &str, cleaned_body: &str) -> bool {
+    let s = subject.trim();
+    let lower_sender = sender.to_lowercase();
+    if s.contains("每日信用管家")
+        || s.contains("信用管家")
+        || s.contains("信用卡电子账单")
+        || s.contains("月账单")
+        || s.contains("对账单")
+    {
+        return true;
+    }
+    if (lower_sender.contains("cmbchina") || cleaned_body.contains("招商银行"))
+        && cleaned_body.contains("每日信用管家")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_cmb_summary_or_noise_line(line: &str) -> bool {
+    let skip_keywords = [
+        "信用额度",
+        "可用额度",
+        "预借现金",
+        "本期应还",
+        "最低还款",
+        "消费总计",
+        "消费汇总",
+        "交易总计",
+        "交易笔数",
+        "总金额",
+        "合计",
+        "积分",
+        "尊敬的",
+        "温馨提示",
+        "客服热线",
+        "系统邮件",
+        "请勿直接回复",
+        "掌上生活",
+        "一键分期",
+        "立即还款",
+        "查看详情",
+        "交易日",
+        "记账日",
+        "交易时间",
+        "交易摘要",
+        "卡号末四位",
+        "交易金额",
+        "人民币金额",
+    ];
+    skip_keywords.iter().any(|k| line.contains(k))
+}
+
+fn parse_flexible_datetime(
+    text: &str,
+    reference_utc: DateTime<Utc>,
+    tz_str: &str,
+) -> Option<DateTime<Utc>> {
+    let tz = parse_user_tz(tz_str);
+    let ref_local = reference_utc.with_timezone(&tz);
+
+    // 1. YYYY[-/]MM[-/]DD HH:MM(:SS)?
+    if let Ok(re) = Regex::new(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?")
+        && let Some(cap) = re.captures(text)
+    {
+        let y: i32 = cap[1].parse().ok()?;
+        let mo: u32 = cap[2].parse().ok()?;
+        let d: u32 = cap[3].parse().ok()?;
+        let h: u32 = cap[4].parse().ok()?;
+        let min: u32 = cap[5].parse().ok()?;
+        let sec: u32 = cap.get(6).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        if let Some(naive) = NaiveDateTime::parse_from_str(
+            &format!("{y:04}-{mo:02}-{d:02} {h:02}:{min:02}:{sec:02}"),
+            "%Y-%m-%d %H:%M:%S",
+        )
+        .ok()
+            && let Some(local_dt) = tz.from_local_datetime(&naive).earliest()
+        {
+            return Some(local_dt.with_timezone(&Utc));
+        }
+    }
+
+    // 2. MM[-/]DD HH:MM(:SS)? or MM月DD日 HH:MM(:SS)?
+    if let Ok(re) = Regex::new(r"(?:(\d{1,2})[-/](\d{1,2})|(\d{1,2})月(\d{1,2})日)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
+        && let Some(cap) = re.captures(text)
+    {
+        let (mo, d): (u32, u32) = if let (Some(m1), Some(d1)) = (cap.get(1), cap.get(2)) {
+            (m1.as_str().parse().ok()?, d1.as_str().parse().ok()?)
+        } else {
+            (cap.get(3)?.as_str().parse().ok()?, cap.get(4)?.as_str().parse().ok()?)
+        };
+        let h: u32 = cap[5].parse().ok()?;
+        let min: u32 = cap[6].parse().ok()?;
+        let sec: u32 = cap.get(7).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let year = ref_local.year();
+        if let Some(naive) = NaiveDateTime::parse_from_str(
+            &format!("{year:04}-{mo:02}-{d:02} {h:02}:{min:02}:{sec:02}"),
+            "%Y-%m-%d %H:%M:%S",
+        )
+        .ok()
+            && let Some(local_dt) = tz.from_local_datetime(&naive).earliest()
+        {
+            return Some(local_dt.with_timezone(&Utc));
+        }
+    }
+
+    // 3. Date-only: YYYY[-/]MM[-/]DD
+    if let Ok(re) = Regex::new(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+        && let Some(cap) = re.captures(text)
+    {
+        let y: i32 = cap[1].parse().ok()?;
+        let mo: u32 = cap[2].parse().ok()?;
+        let d: u32 = cap[3].parse().ok()?;
+        if let Some(naive) = NaiveDateTime::parse_from_str(
+            &format!("{y:04}-{mo:02}-{d:02} 12:00:00"),
+            "%Y-%m-%d %H:%M:%S",
+        )
+        .ok()
+            && let Some(local_dt) = tz.from_local_datetime(&naive).earliest()
+        {
+            return Some(local_dt.with_timezone(&Utc));
+        }
+    }
+
+    None
+}
+
+fn extract_signed_bill_amount(text: &str) -> Option<(i64, bool)> {
+    let patterns = [
+        r"(?:人民币|RMB|CNY|¥|￥)\s*([-+]?[0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        r"([-+]?[0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*元",
+        r"(?:^|\s)([-+]?[0-9][0-9,]*\.[0-9]{2})(?:\s|$)",
+    ];
+    for pat in patterns {
+        if let Ok(re) = Regex::new(pat)
+            && let Some(cap) = re.captures(text)
+            && let Some(m) = cap.get(1)
+        {
+            let raw = m.as_str().replace(',', "");
+            let is_neg = raw.starts_with('-');
+            let unsigned = raw.trim_start_matches(['-', '+']);
+            if let Some(cents) = parse_amount_str(unsigned) {
+                return Some((cents, is_neg));
+            }
+        }
+    }
+    None
+}
+
+/// Parse China Merchants Bank (招商银行) "每日信用管家" multi-transaction daily summary emails.
+/// Splits each transaction detail row/block into an independent `ParsedBill`, skipping credit limit / total rows.
+fn parse_cmb_daily_credit_bill(
+    cleaned_body: &str,
+    received_at_utc: DateTime<Utc>,
+    tz_str: &str,
+) -> Vec<ParsedBill> {
+    let lines: Vec<&str> = cleaned_body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_cmb_summary_or_noise_line(l))
+        .collect();
+
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let dt_anchor_re = Regex::new(
+        r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}月\d{1,2}日\s*\d{1,2}:\d{2}(?::\d{2})?)",
+    )
+    .ok();
+    let standalone_last4_re = Regex::new(r"(?:^|\s)(?:尾号|卡号末四位|卡号)?\s*(\d{4})(?:\s|$)").ok();
+    let strip_noise_re = Regex::new(
+        r"(?:人民币|RMB|CNY|¥|￥)\s*[-+]?[0-9][0-9,]*(?:\.[0-9]{1,2})?|[-+]?[0-9][0-9,]*\.[0-9]{2}\s*元?|\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}月\d{1,2}日\s*\d{1,2}:\d{2}(?::\d{2})?|(?:尾号|卡号末四位|卡号)\s*\d{4}",
+    )
+    .ok();
+
+    // Group consecutive lines into transaction blocks starting at each date/time anchor line
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    for line in &lines {
+        let is_anchor = dt_anchor_re
+            .as_ref()
+            .map(|re| re.is_match(line))
+            .unwrap_or(false);
+        if is_anchor {
+            blocks.push(vec![*line]);
+        } else if let Some(cur) = blocks.last_mut()
+            && cur.len() < 6
+        {
+            cur.push(*line);
+        }
+    }
+
+    let mut bills = Vec::new();
+    for block in blocks {
+        let joined = block.join(" ");
+        let Some((amount_cents, is_neg)) = extract_signed_bill_amount(&joined) else {
+            continue;
+        };
+
+        let occurred_at_utc =
+            parse_flexible_datetime(&joined, received_at_utc, tz_str).unwrap_or(received_at_utc);
+
+        let last4 = extract_last4(&joined).or_else(|| {
+            block.iter().find_map(|l| {
+                let t = l.trim();
+                if t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()) {
+                    Some(t.to_string())
+                } else {
+                    standalone_last4_re
+                        .as_ref()
+                        .and_then(|re| re.captures(t))
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().to_string())
+                        .filter(|d| !d.starts_with("202"))
+                }
+            })
+        });
+
+        let tx_type = if joined.contains("还款") {
+            "transfer"
+        } else if is_neg || joined.contains("退款") || joined.contains("退货") || joined.contains("冲正") {
+            "refund"
+        } else {
+            "expense"
+        }
+        .to_string();
+
+        // Extract readable merchant description by stripping date/amount/last4 tokens
+        let mut merchant_parts = Vec::new();
+        for l in &block {
+            let trimmed = l.trim();
+            if trimmed.len() == 4 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let cleaned = match &strip_noise_re {
+                Some(re) => re.replace_all(trimmed, " ").trim().to_string(),
+                None => trimmed.to_string(),
+            };
+            let cleaned = cleaned
+                .trim_matches(|c: char| matches!(c, ' ' | '-' | '|' | '：' | ':' | ',' | '，'))
+                .to_string();
+            if !cleaned.is_empty()
+                && !matches!(cleaned.as_str(), "消费" | "RMB" | "CNY" | "人民币" | "刷卡")
+            {
+                merchant_parts.push(cleaned);
+            }
+        }
+        let merchant: String = if merchant_parts.is_empty() {
+            "招行信用卡消费".to_string()
+        } else {
+            merchant_parts.join(" ").chars().take(60).collect()
+        };
+
+        let per_tx_note: String = format!("招行每日信用管家 · {}", joined)
+            .chars()
+            .take(300)
+            .collect();
+
+        bills.push(ParsedBill {
+            matched_rule: "内置规则: 招行每日信用管家".to_string(),
+            tx_type,
+            amount_cents,
+            last4,
+            merchant,
+            occurred_at_utc,
+            suggested_tags: detect_tags(&joined),
+            suggested_category_hint: guess_category_hint(&joined),
+            forced_account_id: None,
+            forced_category_id: None,
+            auto_confirm: false,
+            note: Some(per_tx_note),
+        });
+    }
+
+    bills
+}
+
+/// Core pure parsing function returning one or more parsed bills from a single message.
+pub fn parse_bills_core(
     sender: &str,
     subject: &str,
     body: &str,
     received_at_utc: DateTime<Utc>,
     tz_str: &str,
     custom_rules: &[DbRule],
-) -> Option<ParsedBill> {
-    let combined = format!("{}\n{}", subject, body);
+) -> Vec<ParsedBill> {
+    let cleaned_body = clean_email_body(body);
+    let combined = format!("{}\n{}", subject, cleaned_body);
 
     // 1. Custom user rules take highest priority
     for rule in custom_rules {
         if pattern_matches(&rule.sender_pattern, sender)
             && pattern_matches(&rule.subject_pattern, subject)
-            && pattern_matches(&rule.body_pattern, body)
+            && (pattern_matches(&rule.body_pattern, &cleaned_body)
+                || pattern_matches(&rule.body_pattern, body))
         {
             if let Some(amount_cents) = extract_generic_amount(&combined) {
-                return Some(ParsedBill {
+                return vec![ParsedBill {
                     matched_rule: format!("自定义规则: {}", rule.name),
                     tx_type: rule.tx_type.clone(),
                     amount_cents,
@@ -177,12 +505,19 @@ pub fn parse_message_core(
                     forced_account_id: rule.account_id,
                     forced_category_id: rule.category_id,
                     auto_confirm: rule.auto_confirm,
-                });
+                    note: None,
+                }];
             }
         }
     }
 
-    // 2. Built-in rule: China Merchants Bank (招商银行) SMS/email format
+    // 2. Summary / daily credit card bill emails (e.g. 招行每日信用管家)
+    // Must be handled BEFORE single-tx generic rules so credit limits / totals are never misread as a single expense.
+    if is_summary_bill_email(sender, subject, &cleaned_body) {
+        return parse_cmb_daily_credit_bill(&cleaned_body, received_at_utc, tz_str);
+    }
+
+    // 3. Built-in rule: China Merchants Bank (招商银行) SMS/email single-tx format
     // Example: 【招商银行】您账户0982于02月26日20:59在财付通-微信支付-手机充值-中国电信快捷支付50.00元，余额1251.99
     if let Ok(re) = Regex::new(
         r"【招商银行】.*?账户(\d{4})于(\d{2}月\d{2}日\d{2}:\d{2})在(.+?)(快捷支付|消费|支取|转出|入账|转入|退货|退款|还款)([0-9,]+(?:\.[0-9]{1,2})?)元",
@@ -199,7 +534,7 @@ pub fn parse_message_core(
                 _ => "expense",
             }
             .to_string();
-            return Some(ParsedBill {
+            return vec![ParsedBill {
                 matched_rule: "内置规则: 招商银行动账".to_string(),
                 tx_type,
                 amount_cents,
@@ -211,11 +546,12 @@ pub fn parse_message_core(
                 forced_account_id: None,
                 forced_category_id: None,
                 auto_confirm: false,
-            });
+                note: None,
+            }];
         }
     }
 
-    // 3. Built-in generic bank / credit card / Alipay / WeChat notification rule
+    // 4. Built-in generic bank / credit card / Alipay / WeChat notification rule
     let has_finance_keyword = [
         "消费", "支出", "付款", "扣款", "快捷支付", "刷卡", "交易", "入账", "收入", "工资", "退款",
         "退货", "还款", "转出", "转入", "微信支付", "支付宝",
@@ -242,7 +578,8 @@ pub fn parse_message_core(
         let merchant = if !subject.trim().is_empty() {
             subject.trim().chars().take(48).collect()
         } else {
-            body.lines()
+            cleaned_body
+                .lines()
                 .next()
                 .unwrap_or("")
                 .trim()
@@ -251,7 +588,7 @@ pub fn parse_message_core(
                 .collect()
         };
 
-        return Some(ParsedBill {
+        return vec![ParsedBill {
             matched_rule: "内置规则: 通用动账通知".to_string(),
             tx_type,
             amount_cents,
@@ -263,10 +600,26 @@ pub fn parse_message_core(
             forced_account_id: None,
             forced_category_id: None,
             auto_confirm: false,
-        });
+            note: None,
+        }];
     }
 
-    None
+    Vec::new()
+}
+
+/// Single-bill convenience wrapper (used by unit tests).
+#[allow(dead_code)]
+pub fn parse_message_core(
+    sender: &str,
+    subject: &str,
+    body: &str,
+    received_at_utc: DateTime<Utc>,
+    tz_str: &str,
+    custom_rules: &[DbRule],
+) -> Option<ParsedBill> {
+    parse_bills_core(sender, subject, body, received_at_utc, tz_str, custom_rules)
+        .into_iter()
+        .next()
 }
 
 async fn load_enabled_rules(pool: &SqlitePool, ledger_id: i64) -> Result<Vec<DbRule>, String> {
@@ -311,11 +664,11 @@ pub async fn preview_parse_message(
     let accounts = list_accounts(pool, user, ledger_id).await?;
     let categories = list_categories(pool, user, ledger_id).await?;
 
-    let mut parsed_opt =
-        parse_message_core(sender, subject, body, Utc::now(), &user.timezone, &rules);
+    let mut bills =
+        parse_bills_core(sender, subject, body, Utc::now(), &user.timezone, &rules);
     let mut llm_err: Option<String> = None;
-    if parsed_opt.is_none() {
-        match crate::server::llm::extract_bill_with_llm(
+    if bills.is_empty() {
+        match crate::server::llm::extract_bills_with_llm(
             pool,
             ledger_id,
             sender,
@@ -326,13 +679,13 @@ pub async fn preview_parse_message(
         )
         .await
         {
-            Ok(Some(bill)) => parsed_opt = Some(bill),
-            Ok(None) => {}
+            Ok(extracted) => bills = extracted,
             Err(e) => llm_err = Some(e),
         }
     }
 
-    let Some(parsed) = parsed_opt else {
+    let total_bills = bills.len();
+    let Some(mut parsed) = bills.into_iter().next() else {
         return Ok(ParsedPreviewDto {
             matched: false,
             matched_rule: String::new(),
@@ -354,6 +707,9 @@ pub async fn preview_parse_message(
             ),
         });
     };
+    if total_bills > 1 {
+        parsed.matched_rule = format!("{}（共识别 {} 笔，预览第 1 笔）", parsed.matched_rule, total_bills);
+    }
 
     let matched_acc = parsed
         .forced_account_id
@@ -399,7 +755,7 @@ pub async fn preview_parse_message(
 }
 
 pub enum IngestOutcome {
-    CreatedTransaction(i64),
+    CreatedTransactions(Vec<i64>),
     DuplicateRawMessage,
     IgnoredNonBill,
 }
@@ -470,7 +826,7 @@ pub async fn ingest_inbound_message(
     let raw_id = raw_res.last_insert_rowid();
 
     let rules = load_enabled_rules(pool, msg.ledger_id).await?;
-    let mut parsed_opt = parse_message_core(
+    let mut parsed_bills = parse_bills_core(
         &msg.sender,
         &msg.subject,
         &msg.body_text,
@@ -478,8 +834,8 @@ pub async fn ingest_inbound_message(
         &user.timezone,
         &rules,
     );
-    if parsed_opt.is_none() {
-        match crate::server::llm::extract_bill_with_llm(
+    if parsed_bills.is_empty() {
+        match crate::server::llm::extract_bills_with_llm(
             pool,
             msg.ledger_id,
             &msg.sender,
@@ -490,8 +846,7 @@ pub async fn ingest_inbound_message(
         )
         .await
         {
-            Ok(Some(bill)) => parsed_opt = Some(bill),
-            Ok(None) => {}
+            Ok(extracted) => parsed_bills = extracted,
             Err(e) => {
                 let _ = sqlx::query(
                     "UPDATE raw_messages SET parse_status = 'failed', parse_error = ? WHERE id = ?",
@@ -505,110 +860,137 @@ pub async fn ingest_inbound_message(
         }
     }
 
-    let Some(parsed) = parsed_opt else {
+    if parsed_bills.is_empty() {
         let _ = sqlx::query("UPDATE raw_messages SET parse_status = 'ignored' WHERE id = ?")
             .bind(raw_id)
             .execute(pool)
             .await;
         return Ok(IngestOutcome::IgnoredNonBill);
-    };
+    }
 
     let accounts = list_accounts(pool, user, msg.ledger_id).await?;
     let categories = list_categories(pool, user, msg.ledger_id).await?;
+    let fallback_clean_note: String = clean_email_body(&msg.body_text)
+        .chars()
+        .take(300)
+        .collect();
 
-    let account_id = parsed
-        .forced_account_id
-        .or_else(|| {
-            parsed.last4.as_deref().and_then(|l4| {
-                accounts
-                    .iter()
-                    .find(|a| !a.is_archived && a.last4.as_deref() == Some(l4))
-                    .map(|a| a.id)
+    let mut created_ids = Vec::with_capacity(parsed_bills.len());
+    for parsed in parsed_bills {
+        let account_id = parsed
+            .forced_account_id
+            .or_else(|| {
+                parsed.last4.as_deref().and_then(|l4| {
+                    accounts
+                        .iter()
+                        .find(|a| !a.is_archived && a.last4.as_deref() == Some(l4))
+                        .map(|a| a.id)
+                })
+            });
+
+        let category_id = if parsed.tx_type == "transfer" {
+            None
+        } else {
+            parsed.forced_category_id.or_else(|| {
+                parsed.suggested_category_hint.as_deref().and_then(|hint| {
+                    categories
+                        .iter()
+                        .find(|c| c.name.contains(hint) || hint.contains(&c.name))
+                        .map(|c| c.id)
+                })
             })
-        });
+        };
 
-    let category_id = if parsed.tx_type == "transfer" {
-        None
-    } else {
-        parsed.forced_category_id.or_else(|| {
-            parsed.suggested_category_hint.as_deref().and_then(|hint| {
-                categories
-                    .iter()
-                    .find(|c| c.name.contains(hint) || hint.contains(&c.name))
-                    .map(|c| c.id)
-            })
-        })
-    };
-
-    // Dual-notification possible duplicate check (±5 minutes, same amount & type)
-    let win_start = (parsed.occurred_at_utc - Duration::minutes(5)).to_rfc3339();
-    let win_end = (parsed.occurred_at_utc + Duration::minutes(5)).to_rfc3339();
-    let possible_dup_id: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT id FROM transactions
-        WHERE ledger_id = ? AND tx_type = ? AND amount_cents = ?
-          AND occurred_at >= ? AND occurred_at <= ?
-        ORDER BY id DESC LIMIT 1
-        "#,
-    )
-    .bind(msg.ledger_id)
-    .bind(&parsed.tx_type)
-    .bind(parsed.amount_cents)
-    .bind(win_start)
-    .bind(win_end)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None);
-
-    let status = if parsed.auto_confirm && possible_dup_id.is_none() {
-        "confirmed"
-    } else {
-        "pending"
-    };
-
-    let note_text: String = msg.body_text.trim().chars().take(300).collect();
-
-    let tx_res = sqlx::query(
-        r#"
-        INSERT INTO transactions (
-            ledger_id, created_by_user_id, account_id, category_id, tx_type, amount_cents,
-            currency, occurred_at, merchant, note, source, status, include_in_stats,
-            raw_message_id, possible_duplicate_of, created_at, updated_at
+        // Dual-notification possible duplicate check (±5 minutes, same amount & type)
+        let win_start = (parsed.occurred_at_utc - Duration::minutes(5)).to_rfc3339();
+        let win_end = (parsed.occurred_at_utc + Duration::minutes(5)).to_rfc3339();
+        let possible_dup_id: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM transactions
+            WHERE ledger_id = ? AND tx_type = ? AND amount_cents = ?
+              AND occurred_at >= ? AND occurred_at <= ?
+              AND COALESCE(raw_message_id, -1) != ?
+            ORDER BY id DESC LIMIT 1
+            "#,
         )
-        VALUES (?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(msg.ledger_id)
-    .bind(user.id)
-    .bind(account_id)
-    .bind(category_id)
-    .bind(&parsed.tx_type)
-    .bind(parsed.amount_cents)
-    .bind(parsed.occurred_at_utc.to_rfc3339())
-    .bind(&parsed.merchant)
-    .bind(&note_text)
-    .bind(&msg.source_kind)
-    .bind(status)
-    .bind(raw_id)
-    .bind(possible_dup_id)
-    .bind(&now)
-    .bind(&now)
-    .execute(pool)
-    .await
-    .map_err(|e| format!("生成自动流水失败: {e}"))?;
-    let tx_id = tx_res.last_insert_rowid();
+        .bind(msg.ledger_id)
+        .bind(&parsed.tx_type)
+        .bind(parsed.amount_cents)
+        .bind(win_start)
+        .bind(win_end)
+        .bind(raw_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
 
-    // Auto-attach suggested tags (e.g. #微信 / #支付宝)
-    for tag_name in parsed.suggested_tags {
-        if let Ok(tag) = create_tag(pool, user, msg.ledger_id, tag_name).await {
-            let _ = sqlx::query(
-                "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)",
+        let status = if parsed.auto_confirm && possible_dup_id.is_none() {
+            "confirmed"
+        } else {
+            "pending"
+        };
+
+        let note_text = parsed
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>())
+            .unwrap_or_else(|| fallback_clean_note.clone());
+
+        let tx_res = sqlx::query(
+            r#"
+            INSERT INTO transactions (
+                ledger_id, created_by_user_id, account_id, category_id, tx_type, amount_cents,
+                currency, occurred_at, merchant, note, source, status, include_in_stats,
+                raw_message_id, possible_duplicate_of, created_at, updated_at
             )
-            .bind(tx_id)
-            .bind(tag.id)
-            .execute(pool)
-            .await;
+            VALUES (?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(msg.ledger_id)
+        .bind(user.id)
+        .bind(account_id)
+        .bind(category_id)
+        .bind(&parsed.tx_type)
+        .bind(parsed.amount_cents)
+        .bind(parsed.occurred_at_utc.to_rfc3339())
+        .bind(&parsed.merchant)
+        .bind(&note_text)
+        .bind(&msg.source_kind)
+        .bind(status)
+        .bind(raw_id)
+        .bind(possible_dup_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("生成自动流水失败: {e}"))?;
+        let tx_id = tx_res.last_insert_rowid();
+        created_ids.push(tx_id);
+
+        // Auto-attach suggested tags (e.g. #微信 / #支付宝)
+        for tag_name in parsed.suggested_tags {
+            if let Ok(tag) = create_tag(pool, user, msg.ledger_id, tag_name).await {
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)",
+                )
+                .bind(tx_id)
+                .bind(tag.id)
+                .execute(pool)
+                .await;
+            }
         }
+
+        crate::server::web_push::spawn_notify_auto_transaction(
+            pool.clone(),
+            msg.ledger_id,
+            tx_id,
+            parsed.tx_type,
+            parsed.amount_cents,
+            parsed.merchant,
+            status.to_string(),
+            possible_dup_id.is_some(),
+        );
     }
 
     let _ = sqlx::query("UPDATE raw_messages SET parse_status = 'parsed' WHERE id = ?")
@@ -616,18 +998,7 @@ pub async fn ingest_inbound_message(
         .execute(pool)
         .await;
 
-    crate::server::web_push::spawn_notify_auto_transaction(
-        pool.clone(),
-        msg.ledger_id,
-        tx_id,
-        parsed.tx_type,
-        parsed.amount_cents,
-        parsed.merchant,
-        status.to_string(),
-        possible_dup_id.is_some(),
-    );
-
-    Ok(IngestOutcome::CreatedTransaction(tx_id))
+    Ok(IngestOutcome::CreatedTransactions(created_ids))
 }
 
 #[cfg(test)]
@@ -681,5 +1052,63 @@ mod tests {
         assert_eq!(refund.tx_type, "refund");
         assert_eq!(refund.amount_cents, 8850);
         assert!(refund.suggested_tags.contains(&"支付宝".to_string()));
+    }
+
+    #[test]
+    fn test_clean_email_body_strips_outlook_safelinks() {
+        let raw = "[https://s3gw.cmbimg.com/ll65st0201-emaildmz-prd-1255000089/bill_templet_resource/daily_bill_20201111_22d9b61625bb4d3480cc54886a7e6c1d]<https://aus01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fcmbt.cn%2FQAAzBA&data=05%7C02>\n\n招商银行信用卡每日信用管家\n---\n2026/12/09 14:23 6288 支付宝-瑞幸咖啡 RMB 15.90";
+        let cleaned = clean_email_body(raw);
+        assert!(!cleaned.contains("http"));
+        assert!(!cleaned.contains("safelinks"));
+        assert!(cleaned.contains("招商银行信用卡每日信用管家"));
+        assert!(cleaned.contains("支付宝-瑞幸咖啡"));
+    }
+
+    #[test]
+    fn test_parse_cmb_daily_credit_bill_multi_tx() {
+        let raw = r#"
+[https://s3gw.cmbimg.com/ll65st0201-emaildmz-prd-1255000089/bill_templet_resource/daily_bill_20201111.png]<https://aus01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fcmbt.cn>
+尊敬的持卡人：
+信用额度 RMB 50,000.00
+可用额度 RMB 48,123.45
+消费总计 RMB 120.40
+交易时间
+卡号末四位
+交易摘要
+交易金额
+2026/12/09 09:15:20
+6288
+支付宝-瑞幸咖啡
+RMB 15.90
+2026/12/09 18:40:00
+6288
+财付通-微信支付-美团外卖
+RMB 42.50
+2026/12/09 20:10:00
+6288
+京东商城退货
+RMB -18.00
+"#;
+        let bills = parse_bills_core(
+            "ccsvc@message.cmbchina.com",
+            "招商银行信用卡每日信用管家",
+            raw,
+            Utc::now(),
+            "Asia/Shanghai",
+            &[],
+        );
+        assert_eq!(bills.len(), 3);
+        assert_eq!(bills[0].amount_cents, 1590);
+        assert_eq!(bills[0].tx_type, "expense");
+        assert_eq!(bills[0].last4.as_deref(), Some("6288"));
+        assert!(bills[0].merchant.contains("瑞幸咖啡"));
+        assert!(!bills[0].note.as_deref().unwrap_or("").contains("http"));
+
+        assert_eq!(bills[1].amount_cents, 4250);
+        assert_eq!(bills[1].tx_type, "expense");
+        assert!(bills[1].suggested_tags.contains(&"微信".to_string()));
+
+        assert_eq!(bills[2].amount_cents, 1800);
+        assert_eq!(bills[2].tx_type, "refund");
     }
 }

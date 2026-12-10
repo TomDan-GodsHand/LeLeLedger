@@ -885,7 +885,9 @@ pub async fn sync_imap_source_now(
             source_kind: "email".to_string(),
         };
         match ingest_inbound_message(pool, user, msg).await {
-            Ok(IngestOutcome::CreatedTransaction(_)) => report.created_transactions += 1,
+            Ok(IngestOutcome::CreatedTransactions(ids)) => {
+                report.created_transactions += ids.len() as i64;
+            }
             Ok(IngestOutcome::DuplicateRawMessage) => report.skipped_duplicates += 1,
             Ok(IngestOutcome::IgnoredNonBill) => report.ignored_non_bill += 1,
             Err(e) => report.errors.push(e),

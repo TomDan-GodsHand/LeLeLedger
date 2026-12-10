@@ -646,8 +646,12 @@ pub async fn ingest_test_message(
         .await
         .map_err(ServerFnError::new)?
     {
-        crate::server::parser::IngestOutcome::CreatedTransaction(id) => {
-            Ok(format!("已成功解析并生成待核对流水 #{}", id))
+        crate::server::parser::IngestOutcome::CreatedTransactions(ids) => {
+            if ids.len() == 1 {
+                Ok(format!("已成功解析并生成待核对流水 #{}", ids[0]))
+            } else {
+                Ok(format!("已成功解析并生成 {} 笔待核对流水", ids.len()))
+            }
         }
         crate::server::parser::IngestOutcome::DuplicateRawMessage => {
             Ok("该内容已导入过（命中内容哈希去重）".to_string())
