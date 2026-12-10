@@ -4,9 +4,11 @@ use crate::models::{
     AccountDetailDto, AccountDto, AdminUserDto, ApiTokenDto, CategoryDto,
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
     CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
-    LedgerMemberDto, LlmConfigDto, MonthlySummaryDto, OutlookDeviceAuthDto, ParseRuleDto,
-    ParsedPreviewDto, SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto,
-    TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo, WebPushStatusDto,
+    LedgerMemberDto, LlmConfigDto, MailFolderDto, MonthlySummaryDto, OutlookDeviceAuthDto,
+    ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, SaveLlmConfigInput,
+    SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto, TransactionDto,
+    UpdateAccountInput, UpdateCategoryInput, UpdateInboundSourceFoldersInput, UserInfo,
+    WebPushStatusDto,
 };
 
 #[server]
@@ -458,6 +460,46 @@ pub async fn create_imap_source(input: CreateImapSourceInput) -> Result<i64, Ser
         .await
         .map_err(ServerFnError::new)?;
     crate::server::imap_sync::create_imap_source(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn preview_imap_folders(
+    input: PreviewImapFoldersInput,
+) -> Result<Vec<MailFolderDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::preview_imap_folders(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_inbound_source_folders(
+    ledger_id: i64,
+    source_id: i64,
+) -> Result<Vec<MailFolderDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::list_inbound_source_folders(pool, &user, ledger_id, source_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn update_inbound_source_folders(
+    input: UpdateInboundSourceFoldersInput,
+) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::imap_sync::update_inbound_source_folders(pool, &user, input)
         .await
         .map_err(ServerFnError::new)
 }

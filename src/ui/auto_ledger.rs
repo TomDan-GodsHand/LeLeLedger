@@ -3,8 +3,9 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::models::{
     format_cents, tx_type_label, AccountDto, CategoryDto, CompleteOutlookSourceInput,
-    CreateImapSourceInput, CreateParseRuleInput, InboundSourceDto, LlmConfigDto,
-    OutlookDeviceAuthDto, ParseRuleDto, ParsedPreviewDto, SaveLlmConfigInput, TransactionDto,
+    CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto,
+    LlmConfigDto, MailFolderDto, OutlookDeviceAuthDto, ParseRuleDto, ParsedPreviewDto,
+    PreviewImapFoldersInput, SaveLlmConfigInput, TransactionDto, UpdateInboundSourceFoldersInput,
 };
 use crate::ui::icons::Icon;
 
@@ -12,6 +13,7 @@ use crate::ui::icons::Icon;
 enum AutoTab {
     Pending,
     Imap,
+    Webhook,
     Rules,
 }
 
@@ -52,7 +54,12 @@ pub fn AutoLedgerView(
                 button {
                     class: if sub_tab() == AutoTab::Imap { "dim-tab active" } else { "dim-tab" },
                     onclick: move |_| sub_tab.set(AutoTab::Imap),
-                    "IMAP 邮箱 ({sources().len()})"
+                    "邮箱 ({sources().len()})"
+                }
+                button {
+                    class: if sub_tab() == AutoTab::Webhook { "dim-tab active" } else { "dim-tab" },
+                    onclick: move |_| sub_tab.set(AutoTab::Webhook),
+                    "Webhook"
                 }
                 button {
                     class: if sub_tab() == AutoTab::Rules { "dim-tab active" } else { "dim-tab" },
@@ -80,6 +87,9 @@ pub fn AutoLedgerView(
                         on_changed.call(());
                     },
                 }
+            },
+            AutoTab::Webhook => rsx! {
+                WebhookSetupPanel { ledger_id }
             },
             AutoTab::Rules => rsx! {
                 RulesAndTestPanel {
@@ -220,6 +230,17 @@ fn ImapSourcesPanel(
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut folder = use_signal(|| "INBOX".to_string());
+    let mut create_fetched_folders = use_signal(Vec::<MailFolderDto>::new);
+    let mut create_selected_folders = use_signal(|| vec!["INBOX".to_string()]);
+    let mut create_loading_folders = use_signal(|| false);
+
+    // Existing source folder picker state
+    let mut editing_source_id = use_signal(|| Option::<i64>::None);
+    let mut editing_folders = use_signal(Vec::<MailFolderDto>::new);
+    let mut editing_selected = use_signal(Vec::<String>::new);
+    let mut editing_loading = use_signal(|| false);
+    let mut editing_saving = use_signal(|| false);
+    let mut editing_err = use_signal(|| Option::<String>::None);
 
     // Outlook Microsoft Graph API (Device Code Flow) state
     let mut outlook_name = use_signal(|| "我的 Outlook 邮箱".to_string());
@@ -238,6 +259,16 @@ fn ImapSourcesPanel(
         err_msg.set(None);
         status_msg.set(None);
         let p = port().parse::<u16>().unwrap_or(993);
+        let selected = if !create_fetched_folders().is_empty() {
+            let sel = create_selected_folders();
+            if sel.is_empty() {
+                err_msg.set(Some("请至少勾选一个要扫描的文件夹".to_string()));
+                return;
+            }
+            sel
+        } else {
+            Vec::new()
+        };
         let input = CreateImapSourceInput {
             ledger_id,
             name: name(),
@@ -246,6 +277,7 @@ fn ImapSourcesPanel(
             username: username(),
             password: password(),
             folder: folder(),
+            folders: selected,
         };
         spawn(async move {
             match api::create_imap_source(input).await {
@@ -253,6 +285,8 @@ fn ImapSourcesPanel(
                     name.set(String::new());
                     username.set(String::new());
                     password.set(String::new());
+                    create_fetched_folders.set(Vec::new());
+                    create_selected_folders.set(vec!["INBOX".to_string()]);
                     status_msg.set(Some("IMAP 邮箱已加密保存，后台每 3 分钟自动拉取，也可点击「立即同步」测试。".to_string()));
                     on_updated.call(());
                 }
@@ -277,11 +311,13 @@ fn ImapSourcesPanel(
                     let sid = src.id;
                     let enabled = src.is_enabled;
                     let is_syncing = syncing_id() == Some(sid);
+                    let is_editing_folders = editing_source_id() == Some(sid);
                     let is_outlook = src.kind == "outlook_graph";
+                    let initial_folders = src.folders.clone();
                     let source_sub = if is_outlook {
-                        format!("{} · Microsoft Graph / {}", src.username, src.folder)
+                        format!("{} · Microsoft Graph", src.username)
                     } else {
-                        format!("{} · {}:{}/{}", src.username, src.imap_host, src.imap_port, src.folder)
+                        format!("{} · {}:{}", src.username, src.imap_host, src.imap_port)
                     };
                     rsx! {
                         div { class: "card", key: "{sid}",
@@ -304,6 +340,9 @@ fn ImapSourcesPanel(
                                     }
                                     div { style: "font-size:12px;color:var(--text-muted);margin-top:3px;",
                                         "{source_sub}"
+                                    }
+                                    div { style: "font-size:12px;color:var(--text-muted);margin-top:2px;",
+                                        "扫描文件夹：{src.folder}"
                                     }
                                     if let Some(ref ts) = src.last_synced_at {
                                         div { style: "font-size:11px;color:var(--text-muted);margin-top:2px;", "上次同步：{ts}" }
@@ -340,6 +379,31 @@ fn ImapSourcesPanel(
                                     if is_syncing { "同步中..." } else { "立即同步" }
                                 }
                                 button {
+                                    class: if is_editing_folders { "btn btn-primary" } else { "btn btn-secondary" },
+                                    style: "padding:8px 12px;font-size:13px;",
+                                    onclick: move |_| {
+                                        if is_editing_folders {
+                                            editing_source_id.set(None);
+                                            editing_err.set(None);
+                                            return;
+                                        }
+                                        editing_source_id.set(Some(sid));
+                                        editing_selected.set(initial_folders.clone());
+                                        editing_folders.set(Vec::new());
+                                        editing_err.set(None);
+                                        editing_loading.set(true);
+                                        spawn(async move {
+                                            let res = api::list_inbound_source_folders(ledger_id, sid).await;
+                                            editing_loading.set(false);
+                                            match res {
+                                                Ok(list) => editing_folders.set(list),
+                                                Err(e) => editing_err.set(Some(e.to_string())),
+                                            }
+                                        });
+                                    },
+                                    "文件夹"
+                                }
+                                button {
                                     class: "btn btn-secondary",
                                     style: "padding:8px 12px;font-size:13px;",
                                     onclick: move |_| {
@@ -357,11 +421,144 @@ fn ImapSourcesPanel(
                                     onclick: move |_| {
                                         spawn(async move {
                                             if api::delete_inbound_source(ledger_id, sid).await.is_ok() {
+                                                if editing_source_id() == Some(sid) {
+                                                    editing_source_id.set(None);
+                                                }
                                                 on_updated.call(());
                                             }
                                         });
                                     },
                                     "删除"
+                                }
+                            }
+                            if is_editing_folders {
+                                div { style: "margin-top:12px;padding:12px;border-radius:10px;background:var(--surface-muted);border:1px solid var(--border);",
+                                    div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;",
+                                        div { style: "font-size:13px;font-weight:600;",
+                                            "勾选要扫描的文件夹（已选 {editing_selected().len()} 个）"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "btn btn-secondary",
+                                            style: "padding:4px 10px;font-size:12px;",
+                                            disabled: editing_loading(),
+                                            onclick: move |_| {
+                                                editing_err.set(None);
+                                                editing_loading.set(true);
+                                                spawn(async move {
+                                                    let res = api::list_inbound_source_folders(ledger_id, sid).await;
+                                                    editing_loading.set(false);
+                                                    match res {
+                                                        Ok(list) => editing_folders.set(list),
+                                                        Err(e) => editing_err.set(Some(e.to_string())),
+                                                    }
+                                                });
+                                            },
+                                            if editing_loading() { "读取中..." } else { "刷新" }
+                                        }
+                                    }
+                                    if let Some(ref e) = editing_err() {
+                                        div { class: "alert-error", style: "margin-bottom:8px;", "{e}" }
+                                    }
+                                    if editing_loading() {
+                                        div { style: "font-size:12px;color:var(--text-muted);padding:8px 0;",
+                                            "正在连接邮箱读取所有文件夹..."
+                                        }
+                                    } else if editing_folders().is_empty() {
+                                        div { style: "font-size:12px;color:var(--text-muted);padding:8px 0;",
+                                            "未获取到文件夹列表，请点击「刷新」重试。"
+                                        }
+                                    } else {
+                                        div { style: "display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;padding-right:2px;",
+                                            for f in editing_folders() {
+                                                {
+                                                    let fid = f.id.clone();
+                                                    let fid_toggle = f.id.clone();
+                                                    let checked = editing_selected().iter().any(|s| s == &fid);
+                                                    rsx! {
+                                                        label {
+                                                            key: "{fid}",
+                                                            style: "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);cursor:pointer;font-size:13px;",
+                                                            div { style: "display:flex;align-items:center;gap:8px;min-width:0;",
+                                                                input {
+                                                                    r#type: "checkbox",
+                                                                    checked: checked,
+                                                                    onchange: move |ev| {
+                                                                        let is_checked = ev.checked();
+                                                                        let mut list = editing_selected();
+                                                                        if is_checked {
+                                                                            if !list.iter().any(|s| s == &fid_toggle) {
+                                                                                list.push(fid_toggle.clone());
+                                                                            }
+                                                                        } else {
+                                                                            list.retain(|s| s != &fid_toggle);
+                                                                        }
+                                                                        editing_selected.set(list);
+                                                                    },
+                                                                }
+                                                                span { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                                    "{f.display_name}"
+                                                                }
+                                                            }
+                                                            if let Some(unread) = f.unread_count {
+                                                                if unread > 0 {
+                                                                    span { style: "font-size:11px;color:var(--text-muted);flex-shrink:0;",
+                                                                        "{unread} 未读"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { class: "btn-row", style: "margin-top:10px;",
+                                            button {
+                                                r#type: "button",
+                                                class: "btn btn-primary",
+                                                style: "flex:1;padding:8px 12px;font-size:13px;",
+                                                disabled: editing_saving() || editing_selected().is_empty(),
+                                                onclick: move |_| {
+                                                    editing_err.set(None);
+                                                    editing_saving.set(true);
+                                                    let selected = editing_selected();
+                                                    let labels: Vec<(String, String)> = editing_folders()
+                                                        .into_iter()
+                                                        .map(|f| (f.id, f.display_name))
+                                                        .collect();
+                                                    let input = UpdateInboundSourceFoldersInput {
+                                                        ledger_id,
+                                                        source_id: sid,
+                                                        folders: selected,
+                                                        folder_labels: labels,
+                                                    };
+                                                    spawn(async move {
+                                                        let res = api::update_inbound_source_folders(input).await;
+                                                        editing_saving.set(false);
+                                                        match res {
+                                                            Ok(()) => {
+                                                                editing_source_id.set(None);
+                                                                status_msg.set(Some("扫描文件夹已更新，下次同步将同时扫描所选文件夹。".to_string()));
+                                                                on_updated.call(());
+                                                            }
+                                                            Err(e) => editing_err.set(Some(e.to_string())),
+                                                        }
+                                                    });
+                                                },
+                                                if editing_saving() { "保存中..." } else { "保存文件夹" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "btn btn-secondary",
+                                                style: "padding:8px 12px;font-size:13px;",
+                                                onclick: move |_| {
+                                                    editing_source_id.set(None);
+                                                    editing_err.set(None);
+                                                },
+                                                "取消"
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -424,14 +621,86 @@ fn ImapSourcesPanel(
                         label { class: "form-label", "邮箱账号" }
                         input { class: "input", placeholder: "name@qq.com", value: "{username}", oninput: move |e| username.set(e.value()), required: true }
                     }
-                    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:10px;",
-                        div { class: "form-group",
-                            label { class: "form-label", "IMAP 授权码（AES-256 加密存储）" }
-                            input { class: "input", r#type: "password", placeholder: "请填写邮箱开启 IMAP 后生成的授权码", value: "{password}", oninput: move |e| password.set(e.value()), required: true }
+                    div { class: "form-group",
+                        label { class: "form-label", "IMAP 授权码（AES-256 加密存储）" }
+                        input { class: "input", r#type: "password", placeholder: "请填写邮箱开启 IMAP 后生成的授权码", value: "{password}", oninput: move |e| password.set(e.value()), required: true }
+                    }
+                    div { class: "form-group",
+                        div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;",
+                            label { class: "form-label", style: "margin-bottom:0;", "扫描文件夹" }
+                            button {
+                                r#type: "button",
+                                class: "btn btn-secondary",
+                                style: "padding:4px 10px;font-size:12px;",
+                                disabled: create_loading_folders(),
+                                onclick: move |_| {
+                                    err_msg.set(None);
+                                    create_loading_folders.set(true);
+                                    let p = port().parse::<u16>().unwrap_or(993);
+                                    let input = PreviewImapFoldersInput {
+                                        ledger_id,
+                                        imap_host: host(),
+                                        imap_port: p,
+                                        username: username(),
+                                        password: password(),
+                                    };
+                                    spawn(async move {
+                                        let res = api::preview_imap_folders(input).await;
+                                        create_loading_folders.set(false);
+                                        match res {
+                                            Ok(list) => {
+                                                let has_inbox = list.iter().any(|f| f.id.eq_ignore_ascii_case("INBOX"));
+                                                if create_selected_folders().is_empty() {
+                                                    if let Some(first) = list.first() {
+                                                        create_selected_folders.set(vec![first.id.clone()]);
+                                                    }
+                                                } else if !has_inbox && let Some(first) = list.first() {
+                                                    create_selected_folders.set(vec![first.id.clone()]);
+                                                }
+                                                create_fetched_folders.set(list);
+                                            }
+                                            Err(e) => err_msg.set(Some(e.to_string())),
+                                        }
+                                    });
+                                },
+                                if create_loading_folders() { "读取中..." } else { "获取邮箱文件夹" }
+                            }
                         }
-                        div { class: "form-group",
-                            label { class: "form-label", "文件夹" }
-                            input { class: "input", value: "{folder}", oninput: move |e| folder.set(e.value()) }
+                        if create_fetched_folders().is_empty() {
+                            input { class: "input", value: "{folder}", oninput: move |e| folder.set(e.value()), placeholder: "默认 INBOX，也可点击右上角获取全部文件夹勾选" }
+                        } else {
+                            div { style: "display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto;padding:8px;border-radius:10px;background:var(--surface-muted);border:1px solid var(--border);",
+                                for f in create_fetched_folders() {
+                                    {
+                                        let fid = f.id.clone();
+                                        let fid_toggle = f.id.clone();
+                                        let checked = create_selected_folders().iter().any(|s| s == &fid);
+                                        rsx! {
+                                            label {
+                                                key: "{fid}",
+                                                style: "display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);cursor:pointer;font-size:13px;",
+                                                input {
+                                                    r#type: "checkbox",
+                                                    checked: checked,
+                                                    onchange: move |ev| {
+                                                        let is_checked = ev.checked();
+                                                        let mut list = create_selected_folders();
+                                                        if is_checked {
+                                                            if !list.iter().any(|s| s == &fid_toggle) {
+                                                                list.push(fid_toggle.clone());
+                                                            }
+                                                        } else {
+                                                            list.retain(|s| s != &fid_toggle);
+                                                        }
+                                                        create_selected_folders.set(list);
+                                                    },
+                                                }
+                                                span { "{f.display_name}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     button { class: "btn btn-primary btn-block", r#type: "submit", "保存 IMAP 邮箱" }
@@ -548,7 +817,7 @@ fn ImapSourcesPanel(
                                             match res {
                                                 Ok(_) => {
                                                     device_auth.set(None);
-                                                    status_msg.set(Some("Outlook（Microsoft Graph API）已绑定并加密保存，后台每 3 分钟自动同步，也可点击「立即同步」测试。".to_string()));
+                                                    status_msg.set(Some("Outlook（Microsoft Graph API）已绑定并加密保存！可在上方邮箱卡片点击「文件夹」勾选收件箱、垃圾邮件等要扫描的文件夹。".to_string()));
                                                     on_updated.call(());
                                                 }
                                                 Err(e) => err_msg.set(Some(e.to_string())),
@@ -898,6 +1167,246 @@ fn RulesAndTestPanel(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+async fn copy_text_to_clipboard(text: &str) -> bool {
+    let Ok(js_str) = serde_json::to_string(text) else {
+        return false;
+    };
+    let script = format!(
+        r#"
+        const text = {js_str};
+        try {{
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+                await navigator.clipboard.writeText(text);
+                return true;
+            }}
+        }} catch (_e) {{}}
+        try {{
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            return !!ok;
+        }} catch (_e) {{
+            return false;
+        }}
+        "#
+    );
+    document::eval(&script)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+#[component]
+fn WebhookSetupPanel(ledger_id: i64) -> Element {
+    let mut origin = use_signal(String::new);
+    let mut copied_tip = use_signal(|| Option::<String>::None);
+    let mut token_name = use_signal(|| "SmsForwarder".to_string());
+    let mut creating_token = use_signal(|| false);
+    let mut created_token = use_signal(|| Option::<CreatedApiTokenDto>::None);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(val) = document::eval("return window.location.origin || '';").await
+                && let Some(s) = val.as_str()
+                && !s.is_empty()
+            {
+                origin.set(s.trim_end_matches('/').to_string());
+            }
+        });
+    });
+
+    let webhook_path = format!("/api/v1/ledgers/{ledger_id}/inbound/webhook");
+    let webhook_url = if origin().is_empty() {
+        webhook_path.clone()
+    } else {
+        format!("{}{}", origin(), webhook_path)
+    };
+
+    let sms_forwarder_json = "{\n  \"sender\": \"[from]\",\n  \"subject\": \"[title]\",\n  \"body\": \"[org_content]\"\n}";
+    let suggested_keywords = "消费,支出,收入,入账,转出,转入,扣款,还款,退款,余额,交易,动账";
+
+    let url_for_copy = webhook_url.clone();
+    let json_for_copy = sms_forwarder_json.to_string();
+    let kw_for_copy = suggested_keywords.to_string();
+
+    rsx! {
+        if let Some(tip) = copied_tip() {
+            div { class: "card", style: "background:rgba(16,185,129,0.12);border-color:rgba(16,185,129,0.35);color:var(--income);font-size:13px;",
+                "{tip}"
+            }
+        }
+        if let Some(err) = err_msg() {
+            div { class: "alert-error", "{err}" }
+        }
+
+        div { class: "card",
+            h3 { style: "margin:0 0 6px;font-size:15px;", "Webhook 通知转发（SmsForwarder / 快捷指令）" }
+            div { style: "font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:12px;",
+                "将手机银行短信、微信/支付宝收付款通知通过 HTTP POST 直接推送到当前账本，走与邮箱相同的去重、规则解析与 AI 兜底流水线。"
+            }
+
+            div { class: "form-group",
+                div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;",
+                    label { class: "form-label", style: "margin-bottom:0;", "1. Webhook Server 地址（POST）" }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-primary",
+                        style: "padding:4px 10px;font-size:12px;",
+                        onclick: move |_| {
+                            let val = url_for_copy.clone();
+                            spawn(async move {
+                                if copy_text_to_clipboard(&val).await {
+                                    copied_tip.set(Some("已复制 Webhook 地址".to_string()));
+                                } else {
+                                    copied_tip.set(Some("复制失败，请手动长按选中下方地址复制".to_string()));
+                                }
+                            });
+                        },
+                        "复制地址"
+                    }
+                }
+                code { style: "display:block;word-break:break-all;font-size:12px;background:var(--surface-muted);border:1px solid var(--border);padding:10px;border-radius:8px;user-select:all;",
+                    "{webhook_url}"
+                }
+            }
+
+            div { class: "form-group",
+                label { class: "form-label", "2. 鉴权请求头（Headers）" }
+                div { style: "font-size:12px;color:var(--text-muted);margin-bottom:8px;line-height:1.5;",
+                    "需携带写权限的 API 令牌。可直接在此一键生成专用令牌，或使用「设置 → API 令牌」中已有令牌。"
+                }
+                div { style: "display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;",
+                    input {
+                        class: "input",
+                        placeholder: "令牌备注名（如：SmsForwarder）",
+                        value: "{token_name}",
+                        oninput: move |e| token_name.set(e.value()),
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        disabled: creating_token(),
+                        onclick: move |_| {
+                            err_msg.set(None);
+                            copied_tip.set(None);
+                            creating_token.set(true);
+                            let name = {
+                                let t = token_name().trim().to_string();
+                                if t.is_empty() { "SmsForwarder".to_string() } else { t }
+                            };
+                            spawn(async move {
+                                let res = api::create_api_token(name, "write".to_string(), None).await;
+                                creating_token.set(false);
+                                match res {
+                                    Ok(tk) => created_token.set(Some(tk)),
+                                    Err(e) => err_msg.set(Some(e.to_string())),
+                                }
+                            });
+                        },
+                        if creating_token() { "生成中..." } else { "一键生成令牌" }
+                    }
+                }
+
+                if let Some(tk) = created_token() {
+                    {
+                        let bearer_value = format!("Bearer {}", tk.raw_token);
+                        let bearer_for_copy = bearer_value.clone();
+                        rsx! {
+                            div { style: "padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);margin-bottom:8px;",
+                                div { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;",
+                                    span { style: "font-size:12px;font-weight:700;color:var(--income);",
+                                        "令牌「{tk.name}」已创建（仅显示一次），Headers 填 Authorization："
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn-primary",
+                                        style: "padding:4px 10px;font-size:12px;flex-shrink:0;",
+                                        onclick: move |_| {
+                                            let val = bearer_for_copy.clone();
+                                            spawn(async move {
+                                                if copy_text_to_clipboard(&val).await {
+                                                    copied_tip.set(Some("已复制 Authorization 请求头值（Bearer ...）".to_string()));
+                                                } else {
+                                                    copied_tip.set(Some("复制失败，请手动选中下方内容复制".to_string()));
+                                                }
+                                            });
+                                        },
+                                        "复制 Bearer 值"
+                                    }
+                                }
+                                code { style: "display:block;word-break:break-all;font-size:12px;background:var(--surface);padding:8px;border-radius:8px;user-select:all;",
+                                    "{bearer_value}"
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    div { style: "font-size:12px;background:var(--surface-muted);border:1px solid var(--border);padding:8px 10px;border-radius:8px;line-height:1.7;font-family:monospace;",
+                        div { "Authorization: Bearer <你的API_TOKEN>" }
+                        div { "Content-Type: application/json" }
+                    }
+                }
+            }
+
+            div { class: "form-group",
+                div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;",
+                    label { class: "form-label", style: "margin-bottom:0;", "3. SmsForwarder 请求体模板（Webhook Params）" }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        style: "padding:4px 10px;font-size:12px;",
+                        onclick: move |_| {
+                            let val = json_for_copy.clone();
+                            spawn(async move {
+                                if copy_text_to_clipboard(&val).await {
+                                    copied_tip.set(Some("已复制 SmsForwarder JSON 模板".to_string()));
+                                } else {
+                                    copied_tip.set(Some("复制失败，请手动选中下方模板复制".to_string()));
+                                }
+                            });
+                        },
+                        "复制 JSON"
+                    }
+                }
+                pre { style: "margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px;background:var(--surface-muted);border:1px solid var(--border);padding:10px;border-radius:8px;user-select:all;",
+                    "{sms_forwarder_json}"
+                }
+            }
+
+            div { class: "form-group", style: "margin-bottom:0;",
+                div { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;",
+                    label { class: "form-label", style: "margin-bottom:0;", "4. 推荐转发过滤关键词（可选）" }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        style: "padding:4px 10px;font-size:12px;",
+                        onclick: move |_| {
+                            let val = kw_for_copy.clone();
+                            spawn(async move {
+                                if copy_text_to_clipboard(&val).await {
+                                    copied_tip.set(Some("已复制推荐关键词".to_string()));
+                                }
+                            });
+                        },
+                        "复制关键词"
+                    }
+                }
+                div { style: "font-size:12px;color:var(--text-muted);background:var(--surface-muted);border:1px solid var(--border);padding:8px 10px;border-radius:8px;user-select:all;line-height:1.5;",
+                    "{suggested_keywords}"
                 }
             }
         }

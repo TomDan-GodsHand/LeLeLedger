@@ -332,6 +332,16 @@ pub struct AccountDetailDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MailFolderDto {
+    /// Raw folder identifier for IMAP SELECT or Microsoft Graph /mailFolders/{id}/messages
+    pub id: String,
+    /// Human-readable folder name (UTF-7 decoded for IMAP, displayName for Outlook Graph)
+    pub display_name: String,
+    /// Optional unread item count when provided by server
+    pub unread_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InboundSourceDto {
     pub id: i64,
     pub ledger_id: i64,
@@ -340,7 +350,11 @@ pub struct InboundSourceDto {
     pub imap_host: String,
     pub imap_port: u16,
     pub username: String,
+    /// Human-readable summary of watched folders (e.g. "INBOX, 垃圾邮件")
     pub folder: String,
+    /// Raw folder IDs watched by this source
+    #[serde(default)]
+    pub folders: Vec<String>,
     pub is_enabled: bool,
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
@@ -355,6 +369,28 @@ pub struct CreateImapSourceInput {
     pub username: String,
     pub password: String,
     pub folder: String,
+    #[serde(default)]
+    pub folders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PreviewImapFoldersInput {
+    pub ledger_id: i64,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpdateInboundSourceFoldersInput {
+    pub ledger_id: i64,
+    pub source_id: i64,
+    /// Selected folder raw IDs
+    pub folders: Vec<String>,
+    /// Optional (id, display_name) pairs so UI can show friendly names for opaque folder IDs
+    #[serde(default)]
+    pub folder_labels: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

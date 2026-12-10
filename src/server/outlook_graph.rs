@@ -1,10 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::models::{CompleteOutlookSourceInput, OutlookDeviceAuthDto, UserInfo};
+use crate::models::{CompleteOutlookSourceInput, MailFolderDto, OutlookDeviceAuthDto, UserInfo};
 use crate::server::crypto::encrypt_string;
 use crate::server::ledger::ensure_ledger_access;
 
@@ -17,12 +18,78 @@ pub struct OutlookGraphConfig {
     pub client_id: String,
     pub tenant: String,
     pub folder: String,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default)]
+    pub folder_labels: HashMap<String, String>,
     pub email: String,
     pub refresh_token: String,
     #[serde(default)]
     pub access_token: Option<String>,
     #[serde(default)]
     pub access_token_expires_at: Option<String>,
+}
+
+impl OutlookGraphConfig {
+    pub fn effective_folders(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let raw_list: Vec<&str> = if !self.folders.is_empty() {
+            self.folders.iter().map(String::as_str).collect()
+        } else {
+            self.folder.split(',').collect()
+        };
+        for item in raw_list {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            out.push("inbox".to_string());
+        }
+        out
+    }
+
+    pub fn folder_summary(&self) -> String {
+        self.effective_folders()
+            .into_iter()
+            .map(|id| {
+                self.folder_labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if id.eq_ignore_ascii_case("inbox") {
+                            "收件箱 (inbox)".to_string()
+                        } else if id.eq_ignore_ascii_case("junkemail") {
+                            "垃圾邮件 (junkemail)".to_string()
+                        } else {
+                            id
+                        }
+                    })
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphFoldersResponse {
+    #[serde(default)]
+    value: Vec<GraphFolderItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphFolderItem {
+    id: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(rename = "unreadItemCount")]
+    unread_item_count: Option<i64>,
+    #[serde(rename = "isHidden")]
+    is_hidden: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,10 +184,25 @@ pub fn normalize_folder(raw: &str) -> Result<String, String> {
     if f.is_empty() || f.eq_ignore_ascii_case("INBOX") {
         return Ok("inbox".to_string());
     }
-    if f.contains('/') || f.contains('?') || f.contains('#') || f.contains("..") {
+    if f.contains('?') || f.contains('#') || f.contains("..") {
         return Err("无效的文件夹名称".to_string());
     }
     Ok(f.to_string())
+}
+
+fn url_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
 }
 
 fn strip_html_tags(html: &str) -> String {
@@ -286,7 +368,9 @@ pub async fn complete_device_auth_and_save(
         provider: "outlook_graph".to_string(),
         client_id: client_id.to_string(),
         tenant,
-        folder,
+        folder: folder.clone(),
+        folders: vec![folder],
+        folder_labels: HashMap::new(),
         email,
         refresh_token,
         access_token: Some(access_token),
@@ -380,17 +464,11 @@ fn has_valid_cached_token(cfg: &OutlookGraphConfig) -> Option<String> {
     }
 }
 
-/// Fetch the 30 most recent messages from Outlook via Microsoft Graph API.
-/// Returns `(messages, config_mutated)` where `config_mutated` indicates tokens were refreshed.
-pub async fn fetch_recent_messages(
+/// List visible mail folders from Outlook via Microsoft Graph API.
+/// Maps the inbox folder's ID to the well-known `"inbox"` alias so existing configs stay matched.
+pub async fn list_mail_folders(
     cfg: &mut OutlookGraphConfig,
-) -> Result<
-    (
-        Vec<(Option<String>, String, String, String, DateTime<Utc>)>,
-        bool,
-    ),
-    String,
-> {
+) -> Result<(Vec<MailFolderDto>, bool), String> {
     let client = http_client()?;
     let mut config_mutated = false;
 
@@ -402,84 +480,248 @@ pub async fn fetch_recent_messages(
         }
     };
 
-    let folder = normalize_folder(&cfg.folder)?;
-    let url = format!(
-        "https://graph.microsoft.com/v1.0/me/mailFolders/{folder}/messages?$top=30&$orderby=receivedDateTime%20desc&$select=id,internetMessageId,from,subject,body,bodyPreview,receivedDateTime"
+    // Best-effort lookup of well-known inbox ID to keep existing "inbox" selection aligned
+    let mut inbox_raw_id: Option<String> = None;
+    let inbox_url = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=id";
+    if let Ok(mut resp) = client.get(inbox_url).bearer_auth(&token).send().await {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            token = refresh_access_token(&client, cfg).await?;
+            config_mutated = true;
+            if let Ok(r2) = client.get(inbox_url).bearer_auth(&token).send().await {
+                resp = r2;
+            }
+        }
+        if resp.status().is_success()
+            && let Ok(item) = resp.json::<GraphFolderItem>().await
+        {
+            inbox_raw_id = item.id;
+        }
+    }
+
+    let mut next_url = Some(
+        "https://graph.microsoft.com/v1.0/me/mailFolders?$top=100&$select=id,displayName,unreadItemCount,isHidden"
+            .to_string(),
     );
+    let mut folders = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pages = 0usize;
 
-    let mut resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Prefer", "outlook.body-content-type=\"text\"")
-        .send()
-        .await
-        .map_err(|e| format!("请求 Microsoft Graph 邮件列表失败: {e}"))?;
+    while let Some(url) = next_url.take() {
+        pages += 1;
+        if pages > 5 {
+            break;
+        }
+        let mut resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("请求 Microsoft Graph 文件夹列表失败: {e}"))?;
 
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        token = refresh_access_token(&client, cfg).await?;
-        config_mutated = true;
-        resp = client
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            token = refresh_access_token(&client, cfg).await?;
+            config_mutated = true;
+            resp = client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| format!("重试请求 Microsoft Graph 文件夹列表失败: {e}"))?;
+        }
+
+        let status = resp.status();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取 Graph 文件夹响应失败: {e}"))?;
+        if !status.is_success() {
+            let preview: String = body_text.chars().take(240).collect();
+            return Err(format!(
+                "Microsoft Graph 获取文件夹失败 (HTTP {status}): {preview}"
+            ));
+        }
+
+        let page: GraphFoldersResponse = serde_json::from_str(&body_text)
+            .map_err(|e| format!("解析 Graph 文件夹 JSON 失败: {e}"))?;
+        for item in page.value {
+            if item.is_hidden == Some(true) {
+                continue;
+            }
+            let Some(raw_id) = item.id.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let id = if inbox_raw_id.as_deref() == Some(raw_id.as_str()) {
+                "inbox".to_string()
+            } else {
+                raw_id
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let display_name = item
+                .display_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| id.clone());
+            folders.push(MailFolderDto {
+                id,
+                display_name,
+                unread_count: item.unread_item_count,
+            });
+        }
+
+        next_url = page.next_link.filter(|s| !s.trim().is_empty());
+    }
+
+    folders.sort_by(|a, b| {
+        let a_inbox = a.id.eq_ignore_ascii_case("inbox");
+        let b_inbox = b.id.eq_ignore_ascii_case("inbox");
+        b_inbox
+            .cmp(&a_inbox)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
+
+    Ok((folders, config_mutated))
+}
+
+type RawEmailTuple = (Option<String>, String, String, String, DateTime<Utc>);
+
+/// Fetch the 30 most recent messages per configured folder from Outlook via Microsoft Graph API.
+/// Returns `(messages, folder_errors, config_mutated)` where `config_mutated` indicates tokens were refreshed.
+pub async fn fetch_recent_messages(
+    cfg: &mut OutlookGraphConfig,
+) -> Result<(Vec<RawEmailTuple>, Vec<String>, bool), String> {
+    let client = http_client()?;
+    let mut config_mutated = false;
+
+    let mut token = match has_valid_cached_token(cfg) {
+        Some(t) => t,
+        None => {
+            config_mutated = true;
+            refresh_access_token(&client, cfg).await?
+        }
+    };
+
+    let folders = cfg.effective_folders();
+    let mut out = Vec::new();
+    let mut folder_errors = Vec::new();
+    let mut succeeded_folders = 0usize;
+
+    for raw_folder in &folders {
+        let folder = match normalize_folder(raw_folder) {
+            Ok(f) => f,
+            Err(e) => {
+                folder_errors.push(format!("文件夹 {raw_folder} 配置无效: {e}"));
+                continue;
+            }
+        };
+        let encoded_folder = url_encode_path_segment(&folder);
+        let url = format!(
+            "https://graph.microsoft.com/v1.0/me/mailFolders/{encoded_folder}/messages?$top=30&$orderby=receivedDateTime%20desc&$select=id,internetMessageId,from,subject,body,bodyPreview,receivedDateTime"
+        );
+
+        let mut resp = match client
             .get(&url)
             .bearer_auth(&token)
             .header("Prefer", "outlook.body-content-type=\"text\"")
             .send()
             .await
-            .map_err(|e| format!("重试请求 Microsoft Graph 邮件列表失败: {e}"))?;
-    }
-
-    let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取 Graph 邮件响应失败: {e}"))?;
-    if !status.is_success() {
-        let preview: String = body_text.chars().take(240).collect();
-        return Err(format!(
-            "Microsoft Graph 返回错误 (HTTP {status}): {preview}"
-        ));
-    }
-
-    let list: GraphMessagesResponse =
-        serde_json::from_str(&body_text).map_err(|e| format!("解析 Graph 邮件 JSON 失败: {e}"))?;
-
-    let mut out = Vec::with_capacity(list.value.len());
-    for item in list.value {
-        let ext_id = item
-            .internet_message_id
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| item.id.filter(|s| !s.trim().is_empty()));
-        let sender = item
-            .from
-            .and_then(|f| f.email_address)
-            .and_then(|e| e.address)
-            .unwrap_or_default();
-        let subject = item.subject.unwrap_or_default();
-        let body = match item.body {
-            Some(b) => {
-                let raw = b.content.unwrap_or_default();
-                if b.content_type
-                    .as_deref()
-                    .map(|t| t.eq_ignore_ascii_case("html"))
-                    .unwrap_or(false)
-                {
-                    strip_html_tags(&raw)
-                } else {
-                    raw
-                }
+        {
+            Ok(r) => r,
+            Err(e) => {
+                folder_errors.push(format!("请求文件夹 {} 失败: {e}", cfg.folder_labels.get(&folder).unwrap_or(&folder)));
+                continue;
             }
-            None => item.body_preview.unwrap_or_default(),
         };
-        let received_at = item
-            .received_date_time
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now);
 
-        out.push((ext_id, sender, subject, body, received_at));
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            token = refresh_access_token(&client, cfg).await?;
+            config_mutated = true;
+            resp = match client
+                .get(&url)
+                .bearer_auth(&token)
+                .header("Prefer", "outlook.body-content-type=\"text\"")
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    folder_errors.push(format!("重试请求文件夹 {} 失败: {e}", cfg.folder_labels.get(&folder).unwrap_or(&folder)));
+                    continue;
+                }
+            };
+        }
+
+        let status = resp.status();
+        let body_text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                folder_errors.push(format!("读取文件夹 {} 响应失败: {e}", cfg.folder_labels.get(&folder).unwrap_or(&folder)));
+                continue;
+            }
+        };
+        if !status.is_success() {
+            let preview: String = body_text.chars().take(240).collect();
+            folder_errors.push(format!(
+                "文件夹 {} 返回错误 (HTTP {status}): {preview}",
+                cfg.folder_labels.get(&folder).unwrap_or(&folder)
+            ));
+            continue;
+        }
+
+        let list: GraphMessagesResponse = match serde_json::from_str(&body_text) {
+            Ok(l) => l,
+            Err(e) => {
+                folder_errors.push(format!(
+                    "解析文件夹 {} 邮件 JSON 失败: {e}",
+                    cfg.folder_labels.get(&folder).unwrap_or(&folder)
+                ));
+                continue;
+            }
+        };
+
+        succeeded_folders += 1;
+        for item in list.value {
+            let ext_id = item
+                .internet_message_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| item.id.filter(|s| !s.trim().is_empty()));
+            let sender = item
+                .from
+                .and_then(|f| f.email_address)
+                .and_then(|e| e.address)
+                .unwrap_or_default();
+            let subject = item.subject.unwrap_or_default();
+            let body = match item.body {
+                Some(b) => {
+                    let raw = b.content.unwrap_or_default();
+                    if b.content_type
+                        .as_deref()
+                        .map(|t| t.eq_ignore_ascii_case("html"))
+                        .unwrap_or(false)
+                    {
+                        strip_html_tags(&raw)
+                    } else {
+                        raw
+                    }
+                }
+                None => item.body_preview.unwrap_or_default(),
+            };
+            let received_at = item
+                .received_date_time
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+
+            out.push((ext_id, sender, subject, body, received_at));
+        }
     }
 
-    Ok((out, config_mutated))
+    if succeeded_folders == 0 && !folder_errors.is_empty() {
+        return Err(folder_errors.join("；"));
+    }
+
+    Ok((out, folder_errors, config_mutated))
 }
 
 #[cfg(test)]
