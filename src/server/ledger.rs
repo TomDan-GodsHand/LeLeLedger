@@ -554,7 +554,9 @@ pub async fn create_account(
     .await
     .map_err(|e| format!("创建账户失败: {}", e))?;
 
-    Ok(res.last_insert_rowid())
+    let id = res.last_insert_rowid();
+    crate::server::realtime::publish_ledger_change(input.ledger_id, "accounts");
+    Ok(id)
 }
 
 pub async fn update_account(
@@ -700,6 +702,7 @@ pub async fn update_account(
         .await
         .map_err(|e| format!("更新账户失败: {}", e))?;
     }
+    crate::server::realtime::publish_ledger_change(input.ledger_id, "accounts");
     Ok(())
 }
 
@@ -720,6 +723,7 @@ pub async fn set_account_archived(
         .execute(pool)
         .await
         .map_err(|e| format!("更新账户状态失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "accounts");
     Ok(())
 }
 
@@ -753,6 +757,7 @@ pub async fn delete_account(
         .execute(pool)
         .await
         .map_err(|e| format!("删除账户失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "accounts");
     Ok(())
 }
 
@@ -844,7 +849,9 @@ pub async fn create_category(
     .execute(pool)
     .await
     .map_err(|e| format!("创建分类失败: {}", e))?;
-    Ok(res.last_insert_rowid())
+    let id = res.last_insert_rowid();
+    crate::server::realtime::publish_ledger_change(input.ledger_id, "categories");
+    Ok(id)
 }
 
 pub async fn update_category(
@@ -883,6 +890,7 @@ pub async fn update_category(
     .execute(pool)
     .await
     .map_err(|e| format!("更新分类失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(input.ledger_id, "categories");
     Ok(())
 }
 
@@ -901,6 +909,7 @@ pub async fn toggle_category_favorite(
         .execute(pool)
         .await
         .map_err(|e| format!("更新常用分类失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "categories");
     Ok(())
 }
 
@@ -920,6 +929,7 @@ pub async fn delete_category(
     .execute(pool)
     .await
     .map_err(|e| format!("删除分类失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "categories");
     Ok(())
 }
 
@@ -989,6 +999,7 @@ pub async fn create_tag(
     .await
     .map_err(|e| format!("创建标签失败: {}", e))?;
 
+    crate::server::realtime::publish_ledger_change(ledger_id, "tags");
     Ok(TagDto {
         id: res.last_insert_rowid(),
         ledger_id,
@@ -1011,6 +1022,7 @@ pub async fn delete_tag(
         .execute(pool)
         .await
         .map_err(|e| format!("删除标签失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "tags");
     Ok(())
 }
 
@@ -1102,6 +1114,7 @@ pub async fn adjust_account_balance(
     .await
     .map_err(|e| format!("余额调整失败: {}", e))?;
 
+    crate::server::realtime::publish_ledger_change(ledger_id, "transactions");
     Ok(())
 }
 
@@ -1399,6 +1412,7 @@ pub async fn save_transaction(
         .await;
     }
 
+    crate::server::realtime::publish_ledger_change(input.ledger_id, "transactions");
     Ok(tx_id)
 }
 
@@ -1419,6 +1433,7 @@ pub async fn confirm_transaction(
     .execute(pool)
     .await
     .map_err(|e| format!("确认流水失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "transactions");
     Ok(())
 }
 
@@ -1435,6 +1450,7 @@ pub async fn delete_transaction(
         .execute(pool)
         .await
         .map_err(|e| format!("删除流水失败: {}", e))?;
+    crate::server::realtime::publish_ledger_change(ledger_id, "transactions");
     Ok(())
 }
 
@@ -1558,6 +1574,7 @@ pub async fn merge_duplicate_transaction(
         .await
         .map_err(|e| format!("提交合并事务失败: {}", e))?;
 
+    crate::server::realtime::publish_ledger_change(ledger_id, "transactions");
     Ok(target_id)
 }
 
@@ -2029,6 +2046,7 @@ pub async fn create_ledger_for_user(
     let cur = if cur.is_empty() { "CNY".to_string() } else { cur };
 
     let lid = create_ledger_with_defaults(pool, user.id, trimmed, &cur).await?;
+    crate::server::realtime::publish_user_ledgers_change(user.id, Some(lid));
     Ok(LedgerInfo {
         id: lid,
         name: trimmed.to_string(),
@@ -2056,6 +2074,7 @@ pub async fn rename_ledger_for_user(
         .execute(pool)
         .await
         .map_err(|e| format!("重命名账本失败: {}", e))?;
+    crate::server::realtime::publish_ledger_membership_change(ledger_id, Some(user.id));
     Ok(())
 }
 
@@ -2075,11 +2094,21 @@ pub async fn delete_ledger_for_user(
         return Err("至少需要保留 1 个账本，无法删除最后一个账本".to_string());
     }
 
+    let member_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT user_id FROM ledger_members WHERE ledger_id = ?")
+            .bind(ledger_id)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|_| vec![user.id]);
+
     sqlx::query("DELETE FROM ledgers WHERE id = ?")
         .bind(ledger_id)
         .execute(pool)
         .await
         .map_err(|e| format!("删除账本失败: {}", e))?;
+    for uid in member_ids {
+        crate::server::realtime::publish_user_ledgers_change(uid, None);
+    }
     Ok(())
 }
 
@@ -2135,6 +2164,7 @@ pub async fn add_member_to_ledger(
     .await
     .map_err(|e| format!("添加成员失败: {}", e))?;
 
+    crate::server::realtime::publish_ledger_membership_change(ledger_id, Some(target_id));
     let (joined_local, _) = utc_rfc3339_to_local_parts(&now, &user.timezone);
     Ok(LedgerMemberDto {
         user_id: target_id,
@@ -2191,6 +2221,7 @@ pub async fn update_ledger_member_role(
         .execute(pool)
         .await
         .map_err(|e| format!("更新成员角色失败: {}", e))?;
+    crate::server::realtime::publish_ledger_membership_change(ledger_id, Some(target_user_id));
     Ok(())
 }
 
@@ -2248,6 +2279,7 @@ pub async fn remove_member_from_ledger(
         .execute(pool)
         .await
         .map_err(|e| format!("移除成员失败: {}", e))?;
+    crate::server::realtime::publish_ledger_membership_change(ledger_id, Some(target_user_id));
     Ok(())
 }
 

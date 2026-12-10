@@ -331,6 +331,7 @@ fn MainWorkspace(
     let mut tags = use_signal(Vec::<TagDto>::new);
     let mut stats = use_signal(StatsOverviewDto::default);
     let mut refresh_nonce = use_signal(|| 0u64);
+    let mut ledgers_sync_nonce = use_signal(|| 0u64);
 
     // Modals & sub-views
     let mut show_tx_sheet = use_signal(|| false);
@@ -360,6 +361,123 @@ fn MainWorkspace(
                 drawer_view.set(DrawerView::Pending);
             }
         });
+    });
+
+    // Server-Sent Events realtime sync + foreground/online fallback refresh
+    use_effect(move || {
+        spawn(async move {
+            let mut eval = document::eval(
+                r#"
+                (function() {
+                    if (window.__leleRealtimeCleanup) {
+                        try { window.__leleRealtimeCleanup(); } catch (_) {}
+                    }
+                    var timer = null;
+                    var pendingKind = null;
+                    var pendingLedgerId = null;
+                    var lastVisibilityRefresh = 0;
+
+                    function flush() {
+                        timer = null;
+                        var k = pendingKind || 'sync_all';
+                        var lid = pendingLedgerId;
+                        pendingKind = null;
+                        pendingLedgerId = null;
+                        try {
+                            dioxus.send({ kind: k, ledger_id: lid });
+                        } catch (_) {}
+                    }
+
+                    function schedule(kind, ledgerId) {
+                        var lid = (typeof ledgerId === 'number') ? ledgerId : null;
+                        if (kind === 'user_ledgers_changed' || pendingKind === 'user_ledgers_changed') {
+                            pendingKind = 'user_ledgers_changed';
+                            pendingLedgerId = null;
+                        } else if (!pendingKind) {
+                            pendingKind = kind;
+                            pendingLedgerId = lid;
+                        } else if (pendingKind !== kind || pendingLedgerId !== lid) {
+                            pendingKind = 'sync_all';
+                            pendingLedgerId = null;
+                        }
+                        if (timer) clearTimeout(timer);
+                        timer = setTimeout(flush, 250);
+                    }
+
+                    var es = null;
+                    if (typeof EventSource !== 'undefined') {
+                        es = new EventSource('/api/events');
+                        es.addEventListener('change', function(ev) {
+                            try {
+                                var data = JSON.parse(ev.data || '{}');
+                                schedule(data.kind || 'sync_all', data.ledger_id);
+                            } catch (_) {
+                                schedule('sync_all', null);
+                            }
+                        });
+                    }
+
+                    function onVisibilityChange() {
+                        if (document.visibilityState === 'visible') {
+                            var now = Date.now();
+                            if (now - lastVisibilityRefresh > 2000) {
+                                lastVisibilityRefresh = now;
+                                schedule('visibility_resume', null);
+                            }
+                        }
+                    }
+
+                    function onOnline() {
+                        schedule('network_online', null);
+                    }
+
+                    document.addEventListener('visibilitychange', onVisibilityChange);
+                    window.addEventListener('online', onOnline);
+
+                    window.__leleRealtimeCleanup = function() {
+                        if (timer) { clearTimeout(timer); timer = null; }
+                        if (es) { try { es.close(); } catch (_) {} es = null; }
+                        document.removeEventListener('visibilitychange', onVisibilityChange);
+                        window.removeEventListener('online', onOnline);
+                    };
+                })();
+                "#,
+            );
+
+            while let Ok(msg) = eval.recv::<serde_json::Value>().await {
+                let kind = msg
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sync_all");
+                match kind {
+                    "user_ledgers_changed" => {
+                        on_refresh_user.call(());
+                        let next_l = *ledgers_sync_nonce.peek() + 1;
+                        ledgers_sync_nonce.set(next_l);
+                        let next_r = *refresh_nonce.peek() + 1;
+                        refresh_nonce.set(next_r);
+                    }
+                    "ledger_changed" => {
+                        let target_lid = msg.get("ledger_id").and_then(|v| v.as_i64());
+                        let current_lid = *active_ledger_id.peek();
+                        if target_lid.is_none() || target_lid == Some(current_lid) {
+                            let next_r = *refresh_nonce.peek() + 1;
+                            refresh_nonce.set(next_r);
+                        }
+                    }
+                    _ => {
+                        let next_r = *refresh_nonce.peek() + 1;
+                        refresh_nonce.set(next_r);
+                    }
+                }
+            }
+        });
+    });
+
+    use_drop(move || {
+        let _ = document::eval(
+            "if (window.__leleRealtimeCleanup) { try { window.__leleRealtimeCleanup(); } catch (_) {} window.__leleRealtimeCleanup = null; }",
+        );
     });
 
     use_effect(move || {
@@ -555,6 +673,7 @@ fn MainWorkspace(
                     LedgersAndMembersView {
                         current_user_id: user.id,
                         active_ledger_id: active_ledger_id(),
+                        sync_nonce: ledgers_sync_nonce(),
                         on_switch_ledger: move |lid: i64| {
                             selected_account_id.set(None);
                             active_ledger_id.set(lid);

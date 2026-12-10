@@ -1368,6 +1368,7 @@ fn role_label(role: &str) -> &'static str {
 pub fn LedgersAndMembersView(
     current_user_id: i64,
     active_ledger_id: i64,
+    sync_nonce: ReadSignal<u64>,
     on_switch_ledger: EventHandler<i64>,
     on_ledgers_changed: EventHandler<()>,
 ) -> Element {
@@ -1393,6 +1394,7 @@ pub fn LedgersAndMembersView(
 
     use_effect(move || {
         let _n = nonce();
+        let _s = sync_nonce();
         loading.set(true);
         spawn(async move {
             match api::list_my_ledgers().await {

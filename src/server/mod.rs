@@ -10,5 +10,6 @@ pub mod llm;
 pub mod mcp;
 pub mod outlook_graph;
 pub mod parser;
+pub mod realtime;
 pub mod rest_api;
 pub mod web_push;

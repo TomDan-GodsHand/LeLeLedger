@@ -232,6 +232,7 @@ self.addEventListener('notificationclick', (event) => {
             Ok(dioxus_router
                 .merge(api_router)
                 .merge(server::export::build_export_router())
+                .merge(server::realtime::build_realtime_router())
                 .merge(server::rest_api::build_rest_router())
                 .merge(server::mcp::build_mcp_router()))
         });

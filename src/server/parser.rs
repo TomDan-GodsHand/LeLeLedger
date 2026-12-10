@@ -998,6 +998,10 @@ pub async fn ingest_inbound_message(
         .execute(pool)
         .await;
 
+    if !created_ids.is_empty() {
+        crate::server::realtime::publish_ledger_change(msg.ledger_id, "transactions");
+    }
+
     Ok(IngestOutcome::CreatedTransactions(created_ids))
 }
 
