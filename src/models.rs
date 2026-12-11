@@ -246,6 +246,12 @@ pub struct TransactionDto {
     pub tags: Vec<TagDto>,
     pub refund_of_transaction_id: Option<i64>,
     pub possible_duplicate_of: Option<i64>,
+    #[serde(default)]
+    pub raw_message_id: Option<i64>,
+    #[serde(default)]
+    pub parse_method: Option<String>,
+    #[serde(default)]
+    pub matched_rule: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -448,6 +454,8 @@ pub struct CreateParseRuleInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ParsedPreviewDto {
     pub matched: bool,
+    #[serde(default)]
+    pub parse_method: String,
     pub matched_rule: String,
     pub tx_type: String,
     pub amount_cents: i64,
@@ -461,6 +469,34 @@ pub struct ParsedPreviewDto {
     pub suggested_tags: Vec<String>,
     pub auto_confirm: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParseLogTxBriefDto {
+    pub id: i64,
+    pub tx_type: String,
+    pub amount_cents: i64,
+    pub merchant: String,
+    pub status: String,
+    pub occurred_local: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParseLogDto {
+    pub id: i64,
+    pub source_name: String,
+    pub sender: String,
+    pub subject: String,
+    pub body_preview: String,
+    pub body_text: String,
+    pub received_local: String,
+    pub created_local: String,
+    pub parse_status: String,
+    pub parse_method: Option<String>,
+    pub matched_rule: Option<String>,
+    pub parse_error: Option<String>,
+    pub parsed_tx_count: i64,
+    pub transactions: Vec<ParseLogTxBriefDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -639,6 +675,26 @@ pub fn tx_type_label(t: &str) -> &'static str {
         "transfer" => "转账/还款",
         "refund" => "退款",
         _ => "其他",
+    }
+}
+
+pub fn parse_method_label(m: &str) -> &'static str {
+    match m {
+        "custom_rule" => "自定义规则",
+        "builtin_regex" => "内置正则",
+        "llm" => "LLM 解析",
+        "none" => "未命中",
+        _ => "未知",
+    }
+}
+
+pub fn parse_status_label(s: &str) -> &'static str {
+    match s {
+        "parsed" => "已解析",
+        "ignored" => "已忽略",
+        "failed" => "解析失败",
+        "pending" => "待处理",
+        _ => "未知",
     }
 }
 

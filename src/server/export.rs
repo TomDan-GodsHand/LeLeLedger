@@ -248,6 +248,9 @@ mod tests {
             }],
             refund_of_transaction_id: None,
             possible_duplicate_of: None,
+            raw_message_id: None,
+            parse_method: None,
+            matched_rule: None,
         };
         let csv = render_transactions_csv(&[tx]);
         assert!(csv.starts_with('\u{FEFF}'));

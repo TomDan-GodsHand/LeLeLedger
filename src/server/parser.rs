@@ -1,8 +1,12 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use sqlx::{Row, SqlitePool};
 
-use crate::models::{parse_yuan_to_cents, ParsedPreviewDto, UserInfo};
+use crate::models::{
+    parse_yuan_to_cents, ParseLogDto, ParseLogTxBriefDto, ParsedPreviewDto, UserInfo,
+};
 use crate::server::auth::{parse_user_tz, sha256_hex, utc_rfc3339_to_local_parts};
 use crate::server::ledger::{create_tag, ensure_ledger_access, list_accounts, list_categories};
 
@@ -20,6 +24,8 @@ pub struct InboundMessage {
 
 #[derive(Debug, Clone)]
 pub struct ParsedBill {
+    /// "custom_rule" | "builtin_regex" | "llm"
+    pub parse_method: String,
     pub matched_rule: String,
     pub tx_type: String,
     pub amount_cents: i64,
@@ -455,6 +461,7 @@ fn parse_cmb_daily_credit_bill(
             .collect();
 
         bills.push(ParsedBill {
+            parse_method: "builtin_regex".to_string(),
             matched_rule: "内置规则: 招行每日信用管家".to_string(),
             tx_type,
             amount_cents,
@@ -494,6 +501,7 @@ pub fn parse_bills_core(
         {
             if let Some(amount_cents) = extract_generic_amount(&combined) {
                 return vec![ParsedBill {
+                    parse_method: "custom_rule".to_string(),
                     matched_rule: format!("自定义规则: {}", rule.name),
                     tx_type: rule.tx_type.clone(),
                     amount_cents,
@@ -535,6 +543,7 @@ pub fn parse_bills_core(
             }
             .to_string();
             return vec![ParsedBill {
+                parse_method: "builtin_regex".to_string(),
                 matched_rule: "内置规则: 招商银行动账".to_string(),
                 tx_type,
                 amount_cents,
@@ -589,6 +598,7 @@ pub fn parse_bills_core(
         };
 
         return vec![ParsedBill {
+            parse_method: "builtin_regex".to_string(),
             matched_rule: "内置规则: 通用动账通知".to_string(),
             tx_type,
             amount_cents,
@@ -679,7 +689,7 @@ pub async fn preview_parse_message(
         )
         .await
         {
-            Ok(extracted) => bills = extracted,
+            Ok(outcome) => bills = outcome.bills,
             Err(e) => llm_err = Some(e),
         }
     }
@@ -688,6 +698,7 @@ pub async fn preview_parse_message(
     let Some(mut parsed) = bills.into_iter().next() else {
         return Ok(ParsedPreviewDto {
             matched: false,
+            parse_method: "none".to_string(),
             matched_rule: String::new(),
             tx_type: "expense".to_string(),
             amount_cents: 0,
@@ -738,6 +749,7 @@ pub async fn preview_parse_message(
 
     Ok(ParsedPreviewDto {
         matched: true,
+        parse_method: parsed.parse_method,
         matched_rule: parsed.matched_rule,
         tx_type: parsed.tx_type,
         amount_cents: parsed.amount_cents,
@@ -834,6 +846,8 @@ pub async fn ingest_inbound_message(
         &user.timezone,
         &rules,
     );
+    let mut llm_invoked = false;
+    let mut llm_model: Option<String> = None;
     if parsed_bills.is_empty() {
         match crate::server::llm::extract_bills_with_llm(
             pool,
@@ -846,10 +860,14 @@ pub async fn ingest_inbound_message(
         )
         .await
         {
-            Ok(extracted) => parsed_bills = extracted,
+            Ok(outcome) => {
+                llm_invoked = outcome.invoked;
+                llm_model = outcome.model;
+                parsed_bills = outcome.bills;
+            }
             Err(e) => {
                 let _ = sqlx::query(
-                    "UPDATE raw_messages SET parse_status = 'failed', parse_error = ? WHERE id = ?",
+                    "UPDATE raw_messages SET parse_status = 'failed', parse_method = 'llm', matched_rule = 'LLM 兜底解析失败', parse_error = ?, parsed_tx_count = 0 WHERE id = ?",
                 )
                 .bind(&e)
                 .bind(raw_id)
@@ -861,12 +879,34 @@ pub async fn ingest_inbound_message(
     }
 
     if parsed_bills.is_empty() {
-        let _ = sqlx::query("UPDATE raw_messages SET parse_status = 'ignored' WHERE id = ?")
-            .bind(raw_id)
-            .execute(pool)
-            .await;
+        let (method, rule_desc) = if llm_invoked {
+            let desc = match llm_model {
+                Some(m) => format!("LLM 判定非账单 ({m})"),
+                None => "LLM 判定非账单".to_string(),
+            };
+            ("llm", desc)
+        } else {
+            ("none", "未命中规则（未启用 LLM）".to_string())
+        };
+        let _ = sqlx::query(
+            "UPDATE raw_messages SET parse_status = 'ignored', parse_method = ?, matched_rule = ?, parsed_tx_count = 0 WHERE id = ?",
+        )
+        .bind(method)
+        .bind(&rule_desc)
+        .bind(raw_id)
+        .execute(pool)
+        .await;
         return Ok(IngestOutcome::IgnoredNonBill);
     }
+
+    let summary_method = parsed_bills
+        .first()
+        .map(|b| b.parse_method.clone())
+        .unwrap_or_else(|| "builtin_regex".to_string());
+    let summary_rule = parsed_bills
+        .first()
+        .map(|b| b.matched_rule.clone())
+        .unwrap_or_default();
 
     let accounts = list_accounts(pool, user, msg.ledger_id).await?;
     let categories = list_categories(pool, user, msg.ledger_id).await?;
@@ -993,16 +1033,175 @@ pub async fn ingest_inbound_message(
         );
     }
 
-    let _ = sqlx::query("UPDATE raw_messages SET parse_status = 'parsed' WHERE id = ?")
-        .bind(raw_id)
-        .execute(pool)
-        .await;
+    let _ = sqlx::query(
+        "UPDATE raw_messages SET parse_status = 'parsed', parse_method = ?, matched_rule = ?, parsed_tx_count = ? WHERE id = ?",
+    )
+    .bind(&summary_method)
+    .bind(&summary_rule)
+    .bind(created_ids.len() as i64)
+    .bind(raw_id)
+    .execute(pool)
+    .await;
 
     if !created_ids.is_empty() {
         crate::server::realtime::publish_ledger_change(msg.ledger_id, "transactions");
     }
 
     Ok(IngestOutcome::CreatedTransactions(created_ids))
+}
+
+pub async fn list_parse_logs(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    status_filter: Option<String>,
+    method_filter: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<ParseLogDto>, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+
+    let lim = limit.unwrap_or(100).clamp(1, 300);
+    let status_clean = status_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let method_clean = method_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut sql = String::from(
+        r#"
+        SELECT
+            rm.id,
+            rm.source_id,
+            COALESCE(s.name, '') AS source_name,
+            COALESCE(rm.sender, '') AS sender,
+            COALESCE(rm.subject, '') AS subject,
+            rm.body_text,
+            rm.received_at,
+            rm.created_at,
+            rm.parse_status,
+            rm.parse_method,
+            rm.matched_rule,
+            rm.parse_error,
+            rm.parsed_tx_count
+        FROM raw_messages rm
+        LEFT JOIN inbound_sources s ON s.id = rm.source_id
+        WHERE rm.ledger_id = ?
+        "#,
+    );
+
+    if status_clean.is_some() {
+        sql.push_str(" AND rm.parse_status = ?");
+    }
+    if method_clean.is_some() {
+        sql.push_str(" AND rm.parse_method = ?");
+    }
+    sql.push_str(" ORDER BY rm.id DESC LIMIT ?");
+
+    let mut q = sqlx::query(&sql).bind(ledger_id);
+    if let Some(ref st) = status_clean {
+        q = q.bind(st);
+    }
+    if let Some(ref md) = method_clean {
+        q = q.bind(md);
+    }
+    q = q.bind(lim);
+
+    let rows = q
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("查询解析记录失败: {e}"))?;
+
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let raw_ids: Vec<i64> = rows.iter().map(|r| r.get::<i64, _>("id")).collect();
+    let placeholders = std::iter::repeat("?")
+        .take(raw_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let tx_sql = format!(
+        r#"
+        SELECT id, raw_message_id, tx_type, amount_cents, merchant, status, occurred_at
+        FROM transactions
+        WHERE ledger_id = ? AND raw_message_id IN ({placeholders})
+        ORDER BY id ASC
+        "#
+    );
+    let mut tx_q = sqlx::query(&tx_sql).bind(ledger_id);
+    for rid in &raw_ids {
+        tx_q = tx_q.bind(*rid);
+    }
+    let tx_rows = tx_q
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("查询解析关联流水失败: {e}"))?;
+
+    let mut tx_map: HashMap<i64, Vec<ParseLogTxBriefDto>> = HashMap::new();
+    for tr in tx_rows {
+        let rm_id: i64 = tr.get("raw_message_id");
+        let occ_utc: String = tr.get("occurred_at");
+        let (occ_local, _) = utc_rfc3339_to_local_parts(&occ_utc, &user.timezone);
+        tx_map.entry(rm_id).or_default().push(ParseLogTxBriefDto {
+            id: tr.get("id"),
+            tx_type: tr.get("tx_type"),
+            amount_cents: tr.get("amount_cents"),
+            merchant: tr.get("merchant"),
+            status: tr.get("status"),
+            occurred_local: occ_local,
+        });
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let id: i64 = r.get("id");
+            let source_id: Option<i64> = r.get("source_id");
+            let raw_source_name: String = r.get("source_name");
+            let source_name = if !raw_source_name.trim().is_empty() {
+                raw_source_name
+            } else if source_id.is_some() {
+                "已删除邮箱".to_string()
+            } else {
+                "手动测试 / Webhook".to_string()
+            };
+            let body_text: String = r.get("body_text");
+            let cleaned = clean_email_body(&body_text);
+            let body_preview: String = cleaned.chars().take(180).collect();
+            let received_utc: String = r.get("received_at");
+            let created_utc: String = r.get("created_at");
+            let (received_local, _) = utc_rfc3339_to_local_parts(&received_utc, &user.timezone);
+            let (created_local, _) = utc_rfc3339_to_local_parts(&created_utc, &user.timezone);
+            let linked_txs = tx_map.remove(&id).unwrap_or_default();
+            let stored_cnt: i64 = r.get("parsed_tx_count");
+            let parsed_tx_count = if stored_cnt > 0 {
+                stored_cnt
+            } else {
+                linked_txs.len() as i64
+            };
+            ParseLogDto {
+                id,
+                source_name,
+                sender: r.get("sender"),
+                subject: r.get("subject"),
+                body_preview,
+                body_text: cleaned,
+                received_local,
+                created_local,
+                parse_status: r.get("parse_status"),
+                parse_method: r.get("parse_method"),
+                matched_rule: r.get("matched_rule"),
+                parse_error: r.get("parse_error"),
+                parsed_tx_count,
+                transactions: linked_txs,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

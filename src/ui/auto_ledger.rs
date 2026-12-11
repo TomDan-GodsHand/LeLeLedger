@@ -2,19 +2,55 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    format_cents, tx_type_label, AccountDto, CategoryDto, CompleteOutlookSourceInput,
-    CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto,
-    LlmConfigDto, MailFolderDto, OutlookDeviceAuthDto, ParseRuleDto, ParsedPreviewDto,
-    PreviewImapFoldersInput, SaveLlmConfigInput, TransactionDto, UpdateInboundSourceFoldersInput,
+    format_cents, parse_method_label, parse_status_label, tx_type_label, AccountDto, CategoryDto,
+    CompleteOutlookSourceInput, CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto,
+    InboundSourceDto, LlmConfigDto, MailFolderDto, OutlookDeviceAuthDto, ParseLogDto,
+    ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, SaveLlmConfigInput, TransactionDto,
+    UpdateInboundSourceFoldersInput,
 };
 use crate::ui::icons::Icon;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoTab {
     Pending,
+    Logs,
     Imap,
     Webhook,
     Rules,
+}
+
+fn parse_method_badge_style(method: Option<&str>) -> (&'static str, &'static str) {
+    match method {
+        Some("llm") => (
+            "LLM 解析",
+            "background:rgba(139,92,246,0.14);color:#7C3AED;",
+        ),
+        Some("custom_rule") => (
+            "自定义规则",
+            "background:var(--primary-soft);color:var(--primary);",
+        ),
+        Some("builtin_regex") => (
+            "内置正则",
+            "background:rgba(14,165,233,0.14);color:#0284C7;",
+        ),
+        Some("none") => (
+            "未命中",
+            "background:var(--surface-muted);color:var(--text-muted);",
+        ),
+        _ => (
+            "历史记录",
+            "background:var(--surface-muted);color:var(--text-muted);",
+        ),
+    }
+}
+
+fn parse_status_badge_style(status: &str) -> &'static str {
+    match status {
+        "parsed" => "background:rgba(16,185,129,0.14);color:var(--income);",
+        "failed" => "background:rgba(225,29,72,0.14);color:var(--expense);",
+        "ignored" => "background:var(--surface-muted);color:var(--text-muted);",
+        _ => "background:rgba(245,158,11,0.14);color:var(--pending);",
+    }
 }
 
 #[component]
@@ -52,6 +88,11 @@ pub fn AutoLedgerView(
                     "待核对 ({pending_txs.len()})"
                 }
                 button {
+                    class: if sub_tab() == AutoTab::Logs { "dim-tab active" } else { "dim-tab" },
+                    onclick: move |_| sub_tab.set(AutoTab::Logs),
+                    "解析记录"
+                }
+                button {
                     class: if sub_tab() == AutoTab::Imap { "dim-tab active" } else { "dim-tab" },
                     onclick: move |_| sub_tab.set(AutoTab::Imap),
                     "邮箱 ({sources().len()})"
@@ -76,6 +117,12 @@ pub fn AutoLedgerView(
                     pending_txs,
                     on_edit_tx,
                     on_changed,
+                }
+            },
+            AutoTab::Logs => rsx! {
+                ParseLogsPanel {
+                    ledger_id,
+                    refresh_nonce: local_nonce(),
                 }
             },
             AutoTab::Imap => rsx! {
@@ -148,9 +195,22 @@ fn PendingListPanel(
                                             "疑似重复"
                                         }
                                     }
+                                    if let Some(ref method) = tx.parse_method {
+                                        {
+                                            let (m_label, m_style) = parse_method_badge_style(Some(method.as_str()));
+                                            rsx! {
+                                                span { class: "badge", style: "{m_style}", "{m_label}" }
+                                            }
+                                        }
+                                    }
                                 }
                                 div { style: "font-size:12px;color:var(--text-muted);margin-top:4px;",
                                     "{tx.occurred_local} · {tx.account_name.as_deref().unwrap_or(\"未匹配账户\")} · {tx.category_name.as_deref().unwrap_or(\"未分类\")}"
+                                }
+                                if let Some(ref rule) = tx.matched_rule {
+                                    div { style: "font-size:11px;color:var(--text-muted);margin-top:2px;",
+                                        "解析依据：{rule}"
+                                    }
                                 }
                             }
                             div { class: "{amt_class}", "{prefix}¥{format_cents(tx.amount_cents)}" }
@@ -208,6 +268,221 @@ fn PendingListPanel(
                                     });
                                 },
                                 "忽略"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
+    let mut logs = use_signal(Vec::<ParseLogDto>::new);
+    let mut loading = use_signal(|| true);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut status_filter = use_signal(String::new);
+    let mut method_filter = use_signal(String::new);
+    let mut manual_nonce = use_signal(|| 0u64);
+    let mut expanded_id = use_signal(|| Option::<i64>::None);
+
+    use_effect(move || {
+        let _r = refresh_nonce;
+        let _m = manual_nonce();
+        let st = status_filter();
+        let md = method_filter();
+        loading.set(true);
+        err_msg.set(None);
+        spawn(async move {
+            let st_opt = if st.is_empty() { None } else { Some(st) };
+            let md_opt = if md.is_empty() { None } else { Some(md) };
+            match api::list_parse_logs(ledger_id, st_opt, md_opt, Some(100)).await {
+                Ok(list) => logs.set(list),
+                Err(e) => err_msg.set(Some(e.to_string())),
+            }
+            loading.set(false);
+        });
+    });
+
+    let all_logs = logs();
+    let total_cnt = all_logs.len();
+    let regex_cnt = all_logs
+        .iter()
+        .filter(|l| matches!(l.parse_method.as_deref(), Some("builtin_regex" | "custom_rule")))
+        .count();
+    let llm_cnt = all_logs
+        .iter()
+        .filter(|l| l.parse_method.as_deref() == Some("llm"))
+        .count();
+    let failed_cnt = all_logs.iter().filter(|l| l.parse_status == "failed").count();
+
+    rsx! {
+        div { class: "card", style: "padding:12px 14px;",
+            div { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;",
+                div { style: "font-size:13px;font-weight:700;", "入站消息解析记录" }
+                button {
+                    r#type: "button",
+                    class: "icon-btn",
+                    style: "font-size:12px;padding:4px 10px;",
+                    onclick: move |_| manual_nonce.set(manual_nonce() + 1),
+                    if loading() { "刷新中..." } else { "刷新" }
+                }
+            }
+            div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;",
+                for (code, label) in [
+                    ("", "全部状态"),
+                    ("parsed", "已解析"),
+                    ("ignored", "已忽略"),
+                    ("failed", "解析失败"),
+                ] {
+                    button {
+                        r#type: "button",
+                        class: if status_filter() == code { "attr-pill active" } else { "attr-pill" },
+                        onclick: move |_| status_filter.set(code.to_string()),
+                        "{label}"
+                    }
+                }
+            }
+            div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;",
+                for (code, label) in [
+                    ("", "全部方式"),
+                    ("builtin_regex", "内置正则"),
+                    ("custom_rule", "自定义规则"),
+                    ("llm", "LLM 解析"),
+                    ("none", "未命中"),
+                ] {
+                    button {
+                        r#type: "button",
+                        class: if method_filter() == code { "attr-pill active" } else { "attr-pill" },
+                        onclick: move |_| method_filter.set(code.to_string()),
+                        "{label}"
+                    }
+                }
+            }
+            div { style: "font-size:12px;color:var(--text-muted);",
+                "当前展示 {total_cnt} 条（正则/规则 {regex_cnt} · LLM {llm_cnt} · 失败 {failed_cnt}）"
+            }
+        }
+
+        if let Some(err) = err_msg() {
+            div { class: "alert-error", "{err}" }
+        }
+
+        if !loading() && all_logs.is_empty() {
+            div { class: "card empty-state",
+                div { "暂无符合条件的解析记录" }
+                div { style: "font-size:12px;margin-top:4px;", "同步邮箱、推送 Webhook 或在「规则与测试」导入消息后，每条解析过程都会记录在这里" }
+            }
+        }
+
+        for log in all_logs {
+            {
+                let lid = log.id;
+                let is_expanded = expanded_id() == Some(lid);
+                let (method_label, method_style) = parse_method_badge_style(log.parse_method.as_deref());
+                let status_style = parse_status_badge_style(&log.parse_status);
+                let title_text = if log.subject.trim().is_empty() {
+                    "(无标题)".to_string()
+                } else {
+                    log.subject.clone()
+                };
+                rsx! {
+                    div { class: "card", key: "log-{lid}",
+                        div { style: "display:flex;justify-content:space-between;align-items:flex-start;gap:8px;",
+                            div { style: "min-width:0;flex:1;",
+                                div { style: "font-weight:700;font-size:14px;line-height:1.4;word-break:break-word;",
+                                    "{title_text}"
+                                }
+                                div { style: "display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;",
+                                    span { class: "badge", style: "margin-left:0;{status_style}",
+                                        "{parse_status_label(&log.parse_status)}"
+                                    }
+                                    span { class: "badge", style: "margin-left:0;{method_style}",
+                                        "{method_label}"
+                                    }
+                                    if log.parsed_tx_count > 0 {
+                                        span { class: "badge", style: "margin-left:0;background:rgba(16,185,129,0.10);color:var(--income);",
+                                            "生成 {log.parsed_tx_count} 笔"
+                                        }
+                                    }
+                                }
+                            }
+                            span { style: "font-size:11px;color:var(--text-muted);flex-shrink:0;", "#{lid}" }
+                        }
+
+                        if let Some(ref rule) = log.matched_rule {
+                            div { style: "font-size:12px;color:var(--text);margin-top:8px;font-weight:600;",
+                                "命中：{rule}"
+                            }
+                        }
+
+                        div { style: "font-size:11px;color:var(--text-muted);margin-top:4px;line-height:1.5;word-break:break-all;",
+                            "收到：{log.received_local} · 来源：{log.source_name}"
+                            if !log.sender.trim().is_empty() {
+                                " · 发件人：{log.sender}"
+                            }
+                        }
+
+                        if let Some(ref err) = log.parse_error {
+                            div { class: "alert-error", style: "margin-top:8px;margin-bottom:0;font-size:12px;",
+                                "错误：{err}"
+                            }
+                        }
+
+                        if !log.transactions.is_empty() {
+                            div { style: "margin-top:8px;display:flex;flex-direction:column;gap:4px;",
+                                for tx in &log.transactions {
+                                    {
+                                        let (prefix, color) = match tx.tx_type.as_str() {
+                                            "expense" => ("-", "var(--expense)"),
+                                            "income" | "refund" => ("+", "var(--income)"),
+                                            _ => ("", "var(--transfer)"),
+                                        };
+                                        let st_txt = if tx.status == "confirmed" { "已确认" } else { "待核对" };
+                                        rsx! {
+                                            div {
+                                                key: "ltx-{tx.id}",
+                                                style: "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:8px;background:var(--surface-muted);font-size:12px;",
+                                                div { style: "min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                                    span { style: "font-weight:600;",
+                                                        if tx.merchant.is_empty() { "{tx_type_label(&tx.tx_type)}" } else { "{tx.merchant}" }
+                                                    }
+                                                    span { style: "color:var(--text-muted);margin-left:6px;",
+                                                        "{tx.occurred_local} · {st_txt}"
+                                                    }
+                                                }
+                                                span { style: "font-weight:700;color:{color};flex-shrink:0;",
+                                                    "{prefix}¥{format_cents(tx.amount_cents)}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !log.body_text.trim().is_empty() {
+                            div { style: "margin-top:8px;",
+                                button {
+                                    r#type: "button",
+                                    class: "icon-btn",
+                                    style: "font-size:11px;padding:3px 9px;",
+                                    onclick: move |_| {
+                                        if is_expanded {
+                                            expanded_id.set(None);
+                                        } else {
+                                            expanded_id.set(Some(lid));
+                                        }
+                                    },
+                                    if is_expanded { "收起原文" } else { "查看原文" }
+                                }
+                                if is_expanded {
+                                    pre {
+                                        style: "margin:8px 0 0;padding:10px;border-radius:8px;background:var(--surface-muted);font-size:11px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:var(--text-muted);",
+                                        "{log.body_text}"
+                                    }
+                                }
                             }
                         }
                     }
@@ -1005,7 +1280,19 @@ fn RulesAndTestPanel(
             if let Some(p) = preview() {
                 div { style: "margin-top:12px;padding:12px;border-radius:12px;background:var(--surface-muted);font-size:13px;line-height:1.7;",
                     if p.matched {
-                        div { style: "font-weight:700;color:var(--income);", "命中：{p.matched_rule}" }
+                        div { style: "font-weight:700;color:var(--income);display:flex;align-items:center;flex-wrap:wrap;gap:6px;",
+                            span { "命中：{p.matched_rule}" }
+                            if !p.parse_method.is_empty() {
+                                {
+                                    let (_, m_style) = parse_method_badge_style(Some(p.parse_method.as_str()));
+                                    rsx! {
+                                        span { class: "badge", style: "margin-left:0;{m_style}",
+                                            "{parse_method_label(&p.parse_method)}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         div { "类型：{tx_type_label(&p.tx_type)} · 金额：¥{format_cents(p.amount_cents)}" }
                         div { "匹配账户：{p.matched_account_name.as_deref().unwrap_or(\"未匹配（请给对应银行卡填尾号）\")}（尾号：{p.last4.as_deref().unwrap_or(\"-\")}）" }
                         div { "推荐分类：{p.matched_category_name.as_deref().unwrap_or(\"未匹配\")} · 商户：{p.merchant}" }

@@ -5,7 +5,7 @@ use crate::models::{
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
     CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
     LedgerMemberDto, LlmConfigDto, MailFolderDto, MonthlySummaryDto, OutlookDeviceAuthDto,
-    ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, SaveLlmConfigInput,
+    ParseLogDto, ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, SaveLlmConfigInput,
     SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto, TransactionDto,
     UpdateAccountInput, UpdateCategoryInput, UpdateInboundSourceFoldersInput, UserInfo,
     WebPushStatusDto,
@@ -601,6 +601,22 @@ pub async fn delete_parse_rule(ledger_id: i64, rule_id: i64) -> Result<(), Serve
         .await
         .map_err(ServerFnError::new)?;
     crate::server::imap_sync::delete_parse_rule(pool, &user, ledger_id, rule_id)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_parse_logs(
+    ledger_id: i64,
+    status_filter: Option<String>,
+    method_filter: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<ParseLogDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::parser::list_parse_logs(pool, &user, ledger_id, status_filter, method_filter, limit)
         .await
         .map_err(ServerFnError::new)
 }

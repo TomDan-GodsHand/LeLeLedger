@@ -2,8 +2,8 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::models::{
-    format_cents, parse_yuan_to_cents, AccountDto, CategoryDto, CreateCategoryInput,
-    SaveTransactionInput, TagDto, TransactionDto,
+    format_cents, parse_method_label, parse_yuan_to_cents, AccountDto, CategoryDto,
+    CreateCategoryInput, SaveTransactionInput, TagDto, TransactionDto,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 
@@ -58,6 +58,10 @@ pub fn TransactionEditorView(
     let edit_id = editing.as_ref().map(|t| t.id);
     let is_edit = edit_id.is_some();
     let edit_for_refund = editing.clone();
+
+    let edit_parse_method = editing.as_ref().and_then(|t| t.parse_method.clone());
+    let edit_matched_rule = editing.as_ref().and_then(|t| t.matched_rule.clone());
+    let edit_source = editing.as_ref().map(|t| t.source.clone());
 
     let init_type = editing
         .as_ref()
@@ -352,6 +356,32 @@ pub fn TransactionEditorView(
                 div { class: "editor-body",
                     if let Some(err) = err_msg() {
                         div { class: "alert-error", "{err}" }
+                    }
+
+                    if edit_parse_method.is_some() || edit_matched_rule.is_some() {
+                        div {
+                            style: "display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 12px;margin-bottom:10px;border-radius:10px;background:var(--surface-muted);font-size:12px;color:var(--text-muted);",
+                            if let Some(ref m) = edit_parse_method {
+                                span {
+                                    class: "badge",
+                                    style: match m.as_str() {
+                                        "llm" => "margin-left:0;background:rgba(139,92,246,0.14);color:#7C3AED;",
+                                        "custom_rule" => "margin-left:0;background:var(--primary-soft);color:var(--primary);",
+                                        "builtin_regex" => "margin-left:0;background:rgba(14,165,233,0.14);color:#0284C7;",
+                                        _ => "margin-left:0;background:var(--surface);color:var(--text-muted);",
+                                    },
+                                    "{parse_method_label(m)}"
+                                }
+                            }
+                            if let Some(ref rule) = edit_matched_rule {
+                                span { style: "color:var(--text);font-weight:500;", "{rule}" }
+                            }
+                            if let Some(ref src) = edit_source {
+                                if src != "manual" {
+                                    span { "· 来源：{src}" }
+                                }
+                            }
+                        }
                     }
 
                     // Primary Category + Amount Display

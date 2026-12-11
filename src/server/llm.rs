@@ -182,6 +182,7 @@ fn convert_llm_item(
         .filter(|s| !s.is_empty());
 
     Ok(Some(ParsedBill {
+        parse_method: "llm".to_string(),
         matched_rule: format!("LLM 兜底解析 ({model_name})"),
         tx_type,
         amount_cents,
@@ -253,6 +254,13 @@ pub fn parse_llm_json_payload(
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct LlmExtractOutcome {
+    pub invoked: bool,
+    pub model: Option<String>,
+    pub bills: Vec<ParsedBill>,
+}
+
 pub async fn extract_bills_with_llm(
     pool: &SqlitePool,
     ledger_id: i64,
@@ -261,7 +269,7 @@ pub async fn extract_bills_with_llm(
     body: &str,
     received_at_utc: DateTime<Utc>,
     tz_str: &str,
-) -> Result<Vec<ParsedBill>, String> {
+) -> Result<LlmExtractOutcome, String> {
     let row = sqlx::query(
         "SELECT is_enabled, base_url, model, api_key_encrypted FROM llm_configs WHERE ledger_id = ?",
     )
@@ -271,10 +279,18 @@ pub async fn extract_bills_with_llm(
     .map_err(|e| format!("读取 LLM 配置失败: {e}"))?;
 
     let Some(row) = row else {
-        return Ok(Vec::new());
+        return Ok(LlmExtractOutcome {
+            invoked: false,
+            model: None,
+            bills: Vec::new(),
+        });
     };
     if row.get::<i64, _>("is_enabled") == 0 {
-        return Ok(Vec::new());
+        return Ok(LlmExtractOutcome {
+            invoked: false,
+            model: None,
+            bills: Vec::new(),
+        });
     }
 
     let base_url: String = row.get("base_url");
@@ -355,7 +371,12 @@ pub async fn extract_bills_with_llm(
         .and_then(Value::as_str)
         .ok_or_else(|| "LLM 响应缺少 choices[0].message.content".to_string())?;
 
-    parse_llm_json_bills(content, &model, received_at_utc, tz_str)
+    let bills = parse_llm_json_bills(content, &model, received_at_utc, tz_str)?;
+    Ok(LlmExtractOutcome {
+        invoked: true,
+        model: Some(model),
+        bills,
+    })
 }
 
 #[cfg(test)]

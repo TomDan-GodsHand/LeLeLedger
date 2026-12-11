@@ -1178,13 +1178,17 @@ pub async fn list_transactions(
             t.status,
             t.include_in_stats,
             t.refund_of_transaction_id,
-            t.possible_duplicate_of
+            t.possible_duplicate_of,
+            t.raw_message_id,
+            rm.parse_method,
+            rm.matched_rule
         FROM transactions t
         LEFT JOIN accounts a ON a.id = t.account_id
         LEFT JOIN accounts a2 ON a2.id = t.to_account_id
         LEFT JOIN categories c ON c.id = t.category_id
         LEFT JOIN categories cp ON cp.id = c.parent_id
         LEFT JOIN users u ON u.id = t.created_by_user_id
+        LEFT JOIN raw_messages rm ON rm.id = t.raw_message_id
         WHERE t.ledger_id = ?
         "#,
     );
@@ -1253,6 +1257,9 @@ pub async fn list_transactions(
                 tags: tags_map.remove(&id).unwrap_or_default(),
                 refund_of_transaction_id: r.get("refund_of_transaction_id"),
                 possible_duplicate_of: r.get("possible_duplicate_of"),
+                raw_message_id: r.get("raw_message_id"),
+                parse_method: r.get("parse_method"),
+                matched_rule: r.get("matched_rule"),
             }
         })
         .collect())
@@ -1828,13 +1835,17 @@ pub async fn get_account_detail(
             t.status,
             t.include_in_stats,
             t.refund_of_transaction_id,
-            t.possible_duplicate_of
+            t.possible_duplicate_of,
+            t.raw_message_id,
+            rm.parse_method,
+            rm.matched_rule
         FROM transactions t
         LEFT JOIN accounts a ON a.id = t.account_id
         LEFT JOIN accounts a2 ON a2.id = t.to_account_id
         LEFT JOIN categories c ON c.id = t.category_id
         LEFT JOIN categories cp ON cp.id = c.parent_id
         LEFT JOIN users u ON u.id = t.created_by_user_id
+        LEFT JOIN raw_messages rm ON rm.id = t.raw_message_id
         WHERE t.ledger_id = ?
           AND t.status = 'confirmed'
           AND (t.account_id = ? OR (t.tx_type = 'transfer' AND t.to_account_id = ?))
@@ -1889,6 +1900,9 @@ pub async fn get_account_detail(
             tags: tags_map.remove(&id).unwrap_or_default(),
             refund_of_transaction_id: r.get("refund_of_transaction_id"),
             possible_duplicate_of: r.get("possible_duplicate_of"),
+            raw_message_id: r.get("raw_message_id"),
+            parse_method: r.get("parse_method"),
+            matched_rule: r.get("matched_rule"),
         };
 
         let delta = match tx.tx_type.as_str() {
