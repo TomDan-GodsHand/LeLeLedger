@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="LeLeLedger" height="80" />
 </p>
 
-<h1 align="center">LeLeLedger</h1>
+<h1 align="center">LeLeLedger · 乐乐记账</h1>
 
 <p align="center">
   <strong>自托管的个人与家庭自动记账应用</strong><br>
