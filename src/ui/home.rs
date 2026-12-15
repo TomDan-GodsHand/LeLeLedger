@@ -373,6 +373,9 @@ pub fn TransactionListView(
                                             div { class: "tx-body",
                                                 div { class: "tx-title",
                                                     "{primary_title}"
+                                                    if tx.offline_pending {
+                                                        span { class: "badge badge-pending", "待同步" }
+                                                    }
                                                     if tx.status == "pending" {
                                                         span { class: "badge badge-pending", "待核对" }
                                                     }

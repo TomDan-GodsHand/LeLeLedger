@@ -7,6 +7,7 @@ use crate::models::{
     TransactionDto,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
+use crate::ui::offline;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttrModal {
@@ -65,6 +66,8 @@ pub fn TransactionEditorView(
     let edit_parse_method = editing.as_ref().and_then(|t| t.parse_method.clone());
     let edit_matched_rule = editing.as_ref().and_then(|t| t.matched_rule.clone());
     let edit_source = editing.as_ref().map(|t| t.source.clone());
+    let edit_client_uuid = editing.as_ref().and_then(|t| t.client_uuid.clone());
+    let edit_version = editing.as_ref().map(|t| t.version);
 
     let init_type = editing
         .as_ref()
@@ -295,6 +298,8 @@ pub fn TransactionEditorView(
     let first_income_cat_id = categories.iter().find(|c| c.kind == "income").map(|c| c.id);
     let first_expense_cat_id = categories.iter().find(|c| c.kind == "expense").map(|c| c.id);
 
+    let edit_client_uuid_for_save = edit_client_uuid.clone();
+    let edit_client_uuid_for_del = edit_client_uuid.clone();
     let do_save = use_callback(move |keep_for_next: bool| {
         if saving() {
             return;
@@ -313,8 +318,19 @@ pub fn TransactionEditorView(
         };
 
         let ttype = tx_type();
-        let input = SaveTransactionInput {
-            id: current_id(),
+        let cur_id = current_id();
+        let existing_uuid = if cur_id.is_some() {
+            edit_client_uuid_for_save.clone()
+        } else {
+            None
+        };
+        let expected_ver = if cur_id.is_some_and(|id| id > 0) {
+            edit_version
+        } else {
+            None
+        };
+        let base_input = SaveTransactionInput {
+            id: cur_id,
             ledger_id,
             account_id: account_id(),
             to_account_id: if ttype == "transfer" {
@@ -344,15 +360,41 @@ pub fn TransactionEditorView(
             } else {
                 None
             },
+            client_uuid: existing_uuid,
+            expected_version: expected_ver,
         };
 
         saving.set(true);
         let reset_dt = default_datetime.clone();
         spawn(async move {
-            let res = api::save_transaction(input).await;
+            let mut input = base_input;
+            if input.client_uuid.is_none() {
+                input.client_uuid = Some(offline::gen_client_uuid().await);
+            }
+            let is_local_only = input.id.is_some_and(|id| id <= 0);
+            let online = offline::is_navigator_online().await;
+
+            let saved_ok = if is_local_only || !online {
+                match offline::enqueue_upsert(input).await {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                match api::save_transaction_with_conflict(input.clone()).await {
+                    Ok(out) if !out.conflict => Ok(()),
+                    Ok(out) => Err(out
+                        .conflict_message
+                        .unwrap_or_else(|| "该账单已被其他设备修改，请刷新后重试".to_string())),
+                    Err(_) => {
+                        // Network error / server unreachable -> gracefully queue locally
+                        offline::enqueue_upsert(input).await.map(|_| ())
+                    }
+                }
+            };
+
             saving.set(false);
-            match res {
-                Ok(_) => {
+            match saved_ok {
+                Ok(()) => {
                     if keep_for_next {
                         current_id.set(None);
                         amount_str.set(String::new());
@@ -367,7 +409,7 @@ pub fn TransactionEditorView(
                         on_saved.call(false);
                     }
                 }
-                Err(e) => err_msg.set(Some(e.to_string())),
+                Err(e) => err_msg.set(Some(e)),
             }
         });
     });
@@ -1196,8 +1238,26 @@ pub fn TransactionEditorView(
                                     onclick: move |_| {
                                         if let Some(id) = current_id() {
                                             active_modal.set(AttrModal::None);
+                                            let cu = edit_client_uuid_for_del.clone();
                                             spawn(async move {
-                                                if api::delete_transaction(ledger_id, id).await.is_ok() {
+                                                let ok = if id <= 0 || !offline::is_navigator_online().await {
+                                                    offline::enqueue_delete(ledger_id, id, cu, edit_version)
+                                                        .await
+                                                        .is_ok()
+                                                } else {
+                                                    match api::delete_transaction(ledger_id, id).await {
+                                                        Ok(()) => true,
+                                                        Err(_) => offline::enqueue_delete(
+                                                            ledger_id,
+                                                            id,
+                                                            cu,
+                                                            edit_version,
+                                                        )
+                                                        .await
+                                                        .is_ok(),
+                                                    }
+                                                };
+                                                if ok {
                                                     on_saved.call(false);
                                                 }
                                             });
@@ -1537,6 +1597,8 @@ pub fn RefundSheet(
             include_in_stats: true,
             tag_ids: vec![],
             refund_of_transaction_id: Some(orig_id),
+            client_uuid: None,
+            expected_version: None,
         };
         saving.set(true);
         spawn(async move {

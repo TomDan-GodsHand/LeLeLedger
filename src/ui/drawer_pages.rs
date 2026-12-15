@@ -6,6 +6,7 @@ use crate::models::{
     LedgerDetailDto, TagDto, UpdateCategoryInput, UserInfo, APP_VERSION,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
+use crate::ui::offline;
 use crate::ui::ThemeMode;
 
 const CATEGORY_COLOR_SWATCHES: [&str; 8] = [
@@ -545,6 +546,188 @@ pub fn CategoriesAndTagsView(
 }
 
 #[component]
+fn OfflineBackupCard(ledger_id: i64) -> Element {
+    let mut stats = use_signal(offline::OfflineStatsDto::default);
+    let mut busy = use_signal(|| false);
+    let mut status_msg = use_signal(|| Option::<String>::None);
+    let mut err_msg = use_signal(|| Option::<String>::None);
+    let mut nonce = use_signal(|| 0u64);
+
+    use_effect(move || {
+        let _n = nonce();
+        spawn(async move {
+            stats.set(offline::get_offline_stats(ledger_id).await);
+        });
+    });
+
+    let st = stats();
+    let sync_time_label = if st.synced_at_utc.is_empty() {
+        "尚未同步".to_string()
+    } else {
+        st.synced_at_utc.chars().take(19).collect::<String>().replace('T', " ")
+    };
+
+    rsx! {
+        div { class: "card",
+            h3 { style: "margin:0 0 6px;font-size:16px;", "离线存储与本地灾备" }
+            div { style: "font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:10px;",
+                "本机浏览器 IndexedDB 会自动保存完整账本镜像。断网可继续记账，联网后自动合并；若服务器宕机，也可从本机导出 JSON 快照或恢复到新服务器。"
+            }
+
+            div { style: "display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;",
+                div { style: "padding:8px 10px;border-radius:10px;background:var(--surface-muted);text-align:center;",
+                    div { style: "font-size:16px;font-weight:700;", "{st.tx_count}" }
+                    div { style: "font-size:11px;color:var(--text-muted);", "本机缓存账单" }
+                }
+                div { style: "padding:8px 10px;border-radius:10px;background:var(--surface-muted);text-align:center;",
+                    div { style: "font-size:16px;font-weight:700;color:var(--pending);", "{st.pending_count}" }
+                    div { style: "font-size:11px;color:var(--text-muted);", "待同步队列" }
+                }
+                div { style: "padding:8px 10px;border-radius:10px;background:var(--surface-muted);text-align:center;",
+                    div { style: "font-size:16px;font-weight:700;", "{st.approx_kb} KB" }
+                    div { style: "font-size:11px;color:var(--text-muted);", "本地占用" }
+                }
+            }
+
+            div { style: "font-size:11px;color:var(--text-muted);margin-bottom:10px;",
+                "上次镜像更新（UTC）：{sync_time_label}"
+                if st.conflict_count > 0 {
+                    span { style: "color:var(--expense);font-weight:600;margin-left:8px;",
+                        "· 冲突 {st.conflict_count} 笔"
+                    }
+                }
+            }
+
+            if let Some(msg) = status_msg() {
+                div { style: "padding:8px 10px;border-radius:10px;background:rgba(16,185,129,0.12);color:var(--income);font-size:12px;margin-bottom:10px;",
+                    "{msg}"
+                }
+            }
+            if let Some(err) = err_msg() {
+                div { class: "alert-error", "{err}" }
+            }
+
+            div { style: "display:flex;flex-direction:column;gap:8px;",
+                div { class: "btn-row",
+                    button {
+                        r#type: "button",
+                        class: "btn btn-primary",
+                        style: "flex:1;padding:9px 10px;font-size:13px;",
+                        disabled: busy(),
+                        onclick: move |_| {
+                            busy.set(true);
+                            err_msg.set(None);
+                            status_msg.set(None);
+                            spawn(async move {
+                                let (synced, conflicts, _) = offline::sync_outbox_for_ledger(ledger_id).await;
+                                match api::pull_ledger_snapshot(ledger_id, None).await {
+                                    Ok(snap) => {
+                                        let cnt = snap.transactions.len();
+                                        offline::save_snapshot(&snap).await;
+                                        status_msg.set(Some(format!(
+                                            "全量镜像已更新（共 {cnt} 笔流水，本次上传 {synced} 笔，冲突 {conflicts} 笔）"
+                                        )));
+                                        nonce.set(nonce() + 1);
+                                    }
+                                    Err(e) => err_msg.set(Some(format!("同步失败（可能处于离线状态）：{e}"))),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                        if busy() { "处理中..." } else { "同步全量历史到本机" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        style: "flex:1;padding:9px 10px;font-size:13px;",
+                        disabled: busy(),
+                        onclick: move |_| {
+                            err_msg.set(None);
+                            status_msg.set(None);
+                            spawn(async move {
+                                if offline::export_snapshot_download(ledger_id).await {
+                                    status_msg.set(Some("已从本机 IndexedDB 导出 JSON 灾备快照（离线可用）".to_string()));
+                                } else {
+                                    err_msg.set(Some("本机暂无可导出的离线快照，请先在线同步一次".to_string()));
+                                }
+                            });
+                        },
+                        Icon { name: "download", size: 14 }
+                        "离线导出快照"
+                    }
+                }
+                div { class: "btn-row",
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        style: "flex:1;padding:8px 10px;font-size:12px;",
+                        disabled: busy(),
+                        onclick: move |_| {
+                            busy.set(true);
+                            err_msg.set(None);
+                            status_msg.set(None);
+                            spawn(async move {
+                                match offline::get_snapshot(ledger_id).await {
+                                    Some(snap) => match api::restore_ledger_snapshot(ledger_id, snap).await {
+                                        Ok(res) => {
+                                            status_msg.set(Some(format!(
+                                                "本机副本恢复完成：新增流水 {} 笔、账户 {}、分类 {}、标签 {}，跳过已存在 {} 笔",
+                                                res.restored_transactions,
+                                                res.restored_accounts,
+                                                res.restored_categories,
+                                                res.restored_tags,
+                                                res.skipped_existing
+                                            )));
+                                            nonce.set(nonce() + 1);
+                                        }
+                                        Err(e) => err_msg.set(Some(format!("恢复到服务器失败：{e}"))),
+                                    },
+                                    None => err_msg.set(Some("本机暂无缓存副本".to_string())),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                        "用本机副本恢复服务器"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        style: "flex:1;padding:8px 10px;font-size:12px;",
+                        disabled: busy(),
+                        onclick: move |_| {
+                            busy.set(true);
+                            err_msg.set(None);
+                            status_msg.set(None);
+                            spawn(async move {
+                                match offline::pick_snapshot_from_file().await {
+                                    Some(snap) => match api::restore_ledger_snapshot(ledger_id, snap).await {
+                                        Ok(res) => {
+                                            status_msg.set(Some(format!(
+                                                "JSON 快照恢复完成：新增流水 {} 笔、账户 {}、分类 {}、标签 {}，跳过已存在 {} 笔",
+                                                res.restored_transactions,
+                                                res.restored_accounts,
+                                                res.restored_categories,
+                                                res.restored_tags,
+                                                res.skipped_existing
+                                            )));
+                                            nonce.set(nonce() + 1);
+                                        }
+                                        Err(e) => err_msg.set(Some(format!("导入恢复失败：{e}"))),
+                                    },
+                                    None => status_msg.set(Some("已取消选择快照文件或 JSON 格式无效".to_string())),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                        "从 JSON 文件恢复服务器"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub fn SettingsPageView(
     user: UserInfo,
     active_ledger_id: i64,
@@ -893,6 +1076,9 @@ pub fn SettingsPageView(
                 }
             }
         }
+
+        // Offline Storage & Distributed Backup Card
+        OfflineBackupCard { ledger_id: active_ledger_id }
 
         // CSV Data Export Card
         div { class: "card",

@@ -4,9 +4,10 @@ use crate::models::{
     AccountDetailDto, AccountDto, AdminUserDto, ApiTokenDto, CategoryDto,
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
     CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
-    LedgerMemberDto, LinkedRefundDto, LlmConfigDto, MailFolderDto, MonthlySummaryDto, OutlookDeviceAuthDto,
-    ParseLogDto, ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, RefundCandidateDto,
-    SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
+    LedgerMemberDto, LedgerSyncSnapshotDto, LinkedRefundDto, LlmConfigDto, MailFolderDto,
+    MonthlySummaryDto, OutlookDeviceAuthDto, ParseLogDto, ParseRuleDto, ParsedPreviewDto,
+    PreviewImapFoldersInput, RefundCandidateDto, RestoreSnapshotResultDto, SaveLlmConfigInput,
+    SaveTransactionInput, SaveTransactionOutcomeDto, StatsOverviewDto, SyncReportDto, TagDto,
     TransactionDto, UpdateAccountInput, UpdateCategoryInput, UpdateInboundSourceFoldersInput,
     UserInfo, WebPushStatusDto,
 };
@@ -439,6 +440,47 @@ pub async fn save_transaction(input: SaveTransactionInput) -> Result<i64, Server
         .await
         .map_err(ServerFnError::new)?;
     crate::server::ledger::save_transaction(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn save_transaction_with_conflict(
+    input: SaveTransactionInput,
+) -> Result<SaveTransactionOutcomeDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::save_transaction_with_conflict(pool, &user, input)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn pull_ledger_snapshot(
+    ledger_id: i64,
+    since_utc: Option<String>,
+) -> Result<LedgerSyncSnapshotDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::pull_ledger_snapshot(pool, &user, ledger_id, since_utc)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn restore_ledger_snapshot(
+    ledger_id: i64,
+    snapshot: LedgerSyncSnapshotDto,
+) -> Result<RestoreSnapshotResultDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::restore_ledger_snapshot(pool, &user, ledger_id, snapshot)
         .await
         .map_err(ServerFnError::new)
 }

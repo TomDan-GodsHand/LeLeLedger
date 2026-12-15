@@ -825,6 +825,8 @@ async fn handle_mcp(headers: HeaderMap, Json(req): Json<JsonRpcRequest>) -> Resp
                         refund_of_transaction_id: args
                             .get("refund_of_transaction_id")
                             .and_then(Value::as_i64),
+                        client_uuid: None,
+                        expected_version: None,
                     };
                     match ledger::save_transaction(pool, &principal.user, input).await {
                         Ok(tx_id) => tool_text_result(json!({ "id": tx_id, "created": true })),
@@ -880,6 +882,8 @@ async fn handle_mcp(headers: HeaderMap, Json(req): Json<JsonRpcRequest>) -> Resp
                             refund_of_transaction_id: args
                                 .get("refund_of_transaction_id")
                                 .and_then(Value::as_i64),
+                            client_uuid: None,
+                            expected_version: None,
                         };
                         match ledger::save_transaction(pool, &principal.user, input).await {
                             Ok(saved_id) => {

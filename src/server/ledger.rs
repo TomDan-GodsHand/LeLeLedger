@@ -7,8 +7,9 @@ use crate::models::{
     extract_last4_from_card_number, format_cents, is_card_account_type, mask_card_number,
     normalize_card_number, AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto,
     CreateAccountInput, CreateCategoryInput, CreditCardStatusDto, LedgerDetailDto, LedgerInfo,
-    LedgerMemberDto, LinkedRefundDto, MonthlySummaryDto, MonthlyTrendPointDto, RefundCandidateDto,
-    SaveTransactionInput, StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto,
+    LedgerMemberDto, LedgerSyncSnapshotDto, LinkedRefundDto, MonthlySummaryDto,
+    MonthlyTrendPointDto, RefundCandidateDto, RestoreSnapshotResultDto, SaveTransactionInput,
+    SaveTransactionOutcomeDto, StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto,
     UpdateAccountInput, UpdateCategoryInput, UserInfo,
 };
 use crate::server::auth::{
@@ -1183,7 +1184,10 @@ pub async fn list_transactions(
             t.possible_duplicate_of,
             t.raw_message_id,
             rm.parse_method,
-            rm.matched_rule
+            rm.matched_rule,
+            t.client_uuid,
+            t.version,
+            t.updated_at
         FROM transactions t
         LEFT JOIN accounts a ON a.id = t.account_id
         LEFT JOIN accounts a2 ON a2.id = t.to_account_id
@@ -1263,9 +1267,122 @@ pub async fn list_transactions(
                 raw_message_id: r.get("raw_message_id"),
                 parse_method: r.get("parse_method"),
                 matched_rule: r.get("matched_rule"),
+                client_uuid: r.get("client_uuid"),
+                version: r.get("version"),
+                updated_at_utc: r.get("updated_at"),
+                offline_pending: false,
             }
         })
         .collect())
+}
+
+pub async fn get_transaction_by_id(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    tx_id: i64,
+) -> Result<Option<TransactionDto>, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT
+            t.id,
+            t.ledger_id,
+            t.account_id,
+            COALESCE(NULLIF(TRIM(a.alias), ''), a.name) AS account_name,
+            t.to_account_id,
+            COALESCE(NULLIF(TRIM(a2.alias), ''), a2.name) AS to_account_name,
+            t.category_id,
+            CASE WHEN cp.name IS NOT NULL THEN cp.name || '-' || c.name ELSE c.name END AS category_name,
+            c.icon AS category_icon,
+            c.color AS category_color,
+            t.tx_type,
+            t.amount_cents,
+            t.discount_cents,
+            COALESCE((
+                SELECT SUM(r.amount_cents)
+                FROM transactions r
+                WHERE r.refund_of_transaction_id = t.id AND r.status = 'confirmed'
+            ), 0) AS refunded_cents,
+            t.currency,
+            t.occurred_at,
+            t.merchant,
+            t.note,
+            u.display_name AS created_by_name,
+            t.source,
+            t.status,
+            t.include_in_stats,
+            t.refund_of_transaction_id,
+            t.possible_duplicate_of,
+            t.raw_message_id,
+            rm.parse_method,
+            rm.matched_rule,
+            t.client_uuid,
+            t.version,
+            t.updated_at
+        FROM transactions t
+        LEFT JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN accounts a2 ON a2.id = t.to_account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
+        LEFT JOIN users u ON u.id = t.created_by_user_id
+        LEFT JOIN raw_messages rm ON rm.id = t.raw_message_id
+        WHERE t.ledger_id = ? AND t.id = ?
+        "#,
+    )
+    .bind(ledger_id)
+    .bind(tx_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("查询单条流水失败: {}", e))?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let mut tags_map = load_tags_map(pool, ledger_id).await?;
+    let id: i64 = r.get("id");
+    let occurred_at_utc: String = r.get("occurred_at");
+    let (occurred_local, occurred_date) =
+        utc_rfc3339_to_local_parts(&occurred_at_utc, &user.timezone);
+    Ok(Some(TransactionDto {
+        id,
+        ledger_id: r.get("ledger_id"),
+        account_id: r.get("account_id"),
+        account_name: r.get("account_name"),
+        to_account_id: r.get("to_account_id"),
+        to_account_name: r.get("to_account_name"),
+        category_id: r.get("category_id"),
+        category_name: r.get("category_name"),
+        category_icon: r.get("category_icon"),
+        category_color: r.get("category_color"),
+        tx_type: r.get("tx_type"),
+        amount_cents: r.get("amount_cents"),
+        discount_cents: r.get("discount_cents"),
+        refunded_cents: r.get("refunded_cents"),
+        currency: r.get("currency"),
+        occurred_local,
+        occurred_date,
+        occurred_at_utc,
+        merchant: r.get("merchant"),
+        note: r.get("note"),
+        created_by_name: r
+            .get::<Option<String>, _>("created_by_name")
+            .unwrap_or_else(|| "自己".to_string()),
+        source: r.get("source"),
+        status: r.get("status"),
+        include_in_stats: r.get::<i64, _>("include_in_stats") != 0,
+        tags: tags_map.remove(&id).unwrap_or_default(),
+        refund_of_transaction_id: r.get("refund_of_transaction_id"),
+        possible_duplicate_of: r.get("possible_duplicate_of"),
+        raw_message_id: r.get("raw_message_id"),
+        parse_method: r.get("parse_method"),
+        matched_rule: r.get("matched_rule"),
+        client_uuid: r.get("client_uuid"),
+        version: r.get("version"),
+        updated_at_utc: r.get("updated_at"),
+        offline_pending: false,
+    }))
 }
 
 pub async fn list_refundable_expenses(
@@ -1493,6 +1610,20 @@ pub async fn save_transaction(
     user: &UserInfo,
     input: SaveTransactionInput,
 ) -> Result<i64, String> {
+    let outcome = save_transaction_with_conflict(pool, user, input).await?;
+    if outcome.conflict {
+        return Err(outcome
+            .conflict_message
+            .unwrap_or_else(|| "账单版本冲突，请刷新后重试".to_string()));
+    }
+    Ok(outcome.id)
+}
+
+pub async fn save_transaction_with_conflict(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    input: SaveTransactionInput,
+) -> Result<SaveTransactionOutcomeDto, String> {
     ensure_ledger_access(pool, user.id, input.ledger_id, true).await?;
     if input.amount_cents <= 0 {
         return Err("金额必须大于 0".to_string());
@@ -1511,6 +1642,34 @@ pub async fn save_transaction(
     } else {
         0
     };
+
+    let client_uuid_opt = input
+        .client_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Idempotent offline creation: if same client_uuid already synced, return existing record
+    if input.id.is_none()
+        && let Some(ref cu) = client_uuid_opt
+        && let Some(existing) = sqlx::query(
+            "SELECT id, version FROM transactions WHERE ledger_id = ? AND client_uuid = ?",
+        )
+        .bind(input.ledger_id)
+        .bind(cu)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("检查离线幂等键失败: {}", e))?
+    {
+        return Ok(SaveTransactionOutcomeDto {
+            id: existing.get("id"),
+            version: existing.get("version"),
+            conflict: false,
+            conflict_message: None,
+            server_tx: None,
+        });
+    }
 
     let occurred_at = if input.occurred_local.trim().is_empty() {
         Utc::now().to_rfc3339()
@@ -1546,13 +1705,52 @@ pub async fn save_transaction(
 
     let include_flag = if input.include_in_stats { 1 } else { 0 };
 
-    let tx_id = if let Some(id) = input.id {
+    let (tx_id, new_version) = if let Some(id) = input.id {
+        let cur_ver: Option<i64> = sqlx::query_scalar(
+            "SELECT version FROM transactions WHERE id = ? AND ledger_id = ?",
+        )
+        .bind(id)
+        .bind(input.ledger_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("校验账单版本失败: {}", e))?;
+
+        let Some(cur_v) = cur_ver else {
+            if input.expected_version.is_some() {
+                return Ok(SaveTransactionOutcomeDto {
+                    id,
+                    version: 0,
+                    conflict: true,
+                    conflict_message: Some("该账单在服务端已被其他设备删除".to_string()),
+                    server_tx: None,
+                });
+            }
+            return Err("账单不存在".to_string());
+        };
+
+        if let Some(exp_v) = input.expected_version
+            && exp_v != cur_v
+        {
+            let server_tx = get_transaction_by_id(pool, user, input.ledger_id, id).await?;
+            return Ok(SaveTransactionOutcomeDto {
+                id,
+                version: cur_v,
+                conflict: true,
+                conflict_message: Some(format!(
+                    "服务端已被修改（当前 v{cur_v}，本机基于 v{exp_v}）"
+                )),
+                server_tx,
+            });
+        }
+
+        let next_v = cur_v + 1;
         sqlx::query(
             r#"
             UPDATE transactions
             SET account_id = ?, to_account_id = ?, category_id = ?, tx_type = ?,
                 amount_cents = ?, discount_cents = ?, occurred_at = ?, merchant = ?, note = ?,
-                include_in_stats = ?, refund_of_transaction_id = ?, updated_at = ?
+                include_in_stats = ?, refund_of_transaction_id = ?,
+                client_uuid = COALESCE(client_uuid, ?), version = ?, updated_at = ?
             WHERE id = ? AND ledger_id = ?
             "#,
         )
@@ -1567,22 +1765,26 @@ pub async fn save_transaction(
         .bind(&note)
         .bind(include_flag)
         .bind(refund_of_transaction_id)
+        .bind(&client_uuid_opt)
+        .bind(next_v)
         .bind(&now)
         .bind(id)
         .bind(input.ledger_id)
         .execute(pool)
         .await
         .map_err(|e| format!("更新流水失败: {}", e))?;
-        id
+        (id, next_v)
     } else {
+        let final_uuid = client_uuid_opt.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let res = sqlx::query(
             r#"
             INSERT INTO transactions (
                 ledger_id, created_by_user_id, account_id, to_account_id, category_id,
                 tx_type, amount_cents, discount_cents, currency, occurred_at, merchant, note,
-                source, status, include_in_stats, refund_of_transaction_id, created_at, updated_at
+                source, status, include_in_stats, refund_of_transaction_id,
+                client_uuid, version, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, 'manual', 'confirmed', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, 'manual', 'confirmed', ?, ?, ?, 1, ?, ?)
             "#,
         )
         .bind(input.ledger_id)
@@ -1598,12 +1800,13 @@ pub async fn save_transaction(
         .bind(&note)
         .bind(include_flag)
         .bind(refund_of_transaction_id)
+        .bind(&final_uuid)
         .bind(&now)
         .bind(&now)
         .execute(pool)
         .await
         .map_err(|e| format!("新增流水失败: {}", e))?;
-        res.last_insert_rowid()
+        (res.last_insert_rowid(), 1)
     };
 
     sqlx::query("DELETE FROM transaction_tags WHERE transaction_id = ?")
@@ -1622,7 +1825,399 @@ pub async fn save_transaction(
     }
 
     crate::server::realtime::publish_ledger_change(input.ledger_id, "transactions");
-    Ok(tx_id)
+    Ok(SaveTransactionOutcomeDto {
+        id: tx_id,
+        version: new_version,
+        conflict: false,
+        conflict_message: None,
+        server_tx: None,
+    })
+}
+
+pub async fn pull_ledger_snapshot(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    since_utc: Option<String>,
+) -> Result<LedgerSyncSnapshotDto, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+
+    let accounts = list_accounts(pool, user, ledger_id).await?;
+    let categories = list_categories(pool, user, ledger_id).await?;
+    let tags = list_tags(pool, user, ledger_id).await?;
+
+    let since_clean = since_utc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut sql = String::from(
+        r#"
+        SELECT
+            t.id,
+            t.ledger_id,
+            t.account_id,
+            COALESCE(NULLIF(TRIM(a.alias), ''), a.name) AS account_name,
+            t.to_account_id,
+            COALESCE(NULLIF(TRIM(a2.alias), ''), a2.name) AS to_account_name,
+            t.category_id,
+            CASE WHEN cp.name IS NOT NULL THEN cp.name || '-' || c.name ELSE c.name END AS category_name,
+            c.icon AS category_icon,
+            c.color AS category_color,
+            t.tx_type,
+            t.amount_cents,
+            t.discount_cents,
+            COALESCE((
+                SELECT SUM(r.amount_cents)
+                FROM transactions r
+                WHERE r.refund_of_transaction_id = t.id AND r.status = 'confirmed'
+            ), 0) AS refunded_cents,
+            t.currency,
+            t.occurred_at,
+            t.merchant,
+            t.note,
+            u.display_name AS created_by_name,
+            t.source,
+            t.status,
+            t.include_in_stats,
+            t.refund_of_transaction_id,
+            t.possible_duplicate_of,
+            t.raw_message_id,
+            rm.parse_method,
+            rm.matched_rule,
+            t.client_uuid,
+            t.version,
+            t.updated_at
+        FROM transactions t
+        LEFT JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN accounts a2 ON a2.id = t.to_account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
+        LEFT JOIN users u ON u.id = t.created_by_user_id
+        LEFT JOIN raw_messages rm ON rm.id = t.raw_message_id
+        WHERE t.ledger_id = ?
+        "#,
+    );
+    if since_clean.is_some() {
+        sql.push_str(" AND t.updated_at >= ?");
+    }
+    sql.push_str(" ORDER BY t.occurred_at DESC, t.id DESC");
+
+    let mut q = sqlx::query(&sql).bind(ledger_id);
+    if let Some(ref since) = since_clean {
+        q = q.bind(since);
+    }
+    let rows = q
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("拉取本地离线镜像失败: {}", e))?;
+    let mut tags_map = load_tags_map(pool, ledger_id).await?;
+
+    let transactions = rows
+        .into_iter()
+        .map(|r| {
+            let id: i64 = r.get("id");
+            let occurred_at_utc: String = r.get("occurred_at");
+            let (occurred_local, occurred_date) =
+                utc_rfc3339_to_local_parts(&occurred_at_utc, &user.timezone);
+            TransactionDto {
+                id,
+                ledger_id: r.get("ledger_id"),
+                account_id: r.get("account_id"),
+                account_name: r.get("account_name"),
+                to_account_id: r.get("to_account_id"),
+                to_account_name: r.get("to_account_name"),
+                category_id: r.get("category_id"),
+                category_name: r.get("category_name"),
+                category_icon: r.get("category_icon"),
+                category_color: r.get("category_color"),
+                tx_type: r.get("tx_type"),
+                amount_cents: r.get("amount_cents"),
+                discount_cents: r.get("discount_cents"),
+                refunded_cents: r.get("refunded_cents"),
+                currency: r.get("currency"),
+                occurred_local,
+                occurred_date,
+                occurred_at_utc,
+                merchant: r.get("merchant"),
+                note: r.get("note"),
+                created_by_name: r
+                    .get::<Option<String>, _>("created_by_name")
+                    .unwrap_or_else(|| "自己".to_string()),
+                source: r.get("source"),
+                status: r.get("status"),
+                include_in_stats: r.get::<i64, _>("include_in_stats") != 0,
+                tags: tags_map.remove(&id).unwrap_or_default(),
+                refund_of_transaction_id: r.get("refund_of_transaction_id"),
+                possible_duplicate_of: r.get("possible_duplicate_of"),
+                raw_message_id: r.get("raw_message_id"),
+                parse_method: r.get("parse_method"),
+                matched_rule: r.get("matched_rule"),
+                client_uuid: r.get("client_uuid"),
+                version: r.get("version"),
+                updated_at_utc: r.get("updated_at"),
+                offline_pending: false,
+            }
+        })
+        .collect();
+
+    Ok(LedgerSyncSnapshotDto {
+        ledger_id,
+        synced_at_utc: Utc::now().to_rfc3339(),
+        is_incremental: since_clean.is_some(),
+        accounts,
+        categories,
+        tags,
+        transactions,
+    })
+}
+
+pub async fn restore_ledger_snapshot(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    snapshot: LedgerSyncSnapshotDto,
+) -> Result<RestoreSnapshotResultDto, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, true).await?;
+
+    let mut result = RestoreSnapshotResultDto::default();
+    let now = Utc::now().to_rfc3339();
+
+    // 1. Restore/map accounts by (name, account_type)
+    let existing_accounts = list_accounts(pool, user, ledger_id).await?;
+    let mut acc_id_map: HashMap<i64, i64> = HashMap::new();
+    for src in &snapshot.accounts {
+        if let Some(found) = existing_accounts.iter().find(|a| {
+            a.name.trim() == src.name.trim() && a.account_type == src.account_type
+        }) {
+            acc_id_map.insert(src.id, found.id);
+        } else {
+            let new_id = create_account(
+                pool,
+                user,
+                CreateAccountInput {
+                    ledger_id,
+                    name: src.name.clone(),
+                    account_type: src.account_type.clone(),
+                    alias: src.alias.clone(),
+                    last4: src.last4.clone(),
+                    card_number: None,
+                    initial_balance_cents: src.initial_balance_cents,
+                    credit_limit_cents: src.credit_limit_cents,
+                    statement_day: src.statement_day,
+                    repayment_day: src.repayment_day,
+                    repayment_reminder_days: src.repayment_reminder_days,
+                    repayment_reminder_time: src.repayment_reminder_time.clone(),
+                    annual_fee_cents: src.annual_fee_cents,
+                    annual_fee_waiver_tx_count: src.annual_fee_waiver_tx_count,
+                },
+            )
+            .await?;
+            acc_id_map.insert(src.id, new_id);
+            result.restored_accounts += 1;
+        }
+    }
+
+    // 2. Restore/map categories (parents first, then children)
+    let existing_cats = list_categories(pool, user, ledger_id).await?;
+    let mut cat_id_map: HashMap<i64, i64> = HashMap::new();
+    for pass_children in [false, true] {
+        for src in &snapshot.categories {
+            if src.parent_id.is_some() != pass_children {
+                continue;
+            }
+            let mapped_parent = src.parent_id.and_then(|pid| cat_id_map.get(&pid).copied());
+            if let Some(found) = existing_cats.iter().find(|c| {
+                c.kind == src.kind
+                    && c.name.trim() == src.name.trim()
+                    && c.parent_id == mapped_parent
+            }) {
+                cat_id_map.insert(src.id, found.id);
+            } else {
+                let new_id = create_category(
+                    pool,
+                    user,
+                    CreateCategoryInput {
+                        ledger_id,
+                        parent_id: mapped_parent,
+                        name: src.name.clone(),
+                        kind: src.kind.clone(),
+                        icon: src.icon.clone(),
+                        color: src.color.clone(),
+                    },
+                )
+                .await?;
+                cat_id_map.insert(src.id, new_id);
+                result.restored_categories += 1;
+            }
+        }
+    }
+
+    // 3. Restore/map tags by name
+    let existing_tags = list_tags(pool, user, ledger_id).await?;
+    let mut tag_id_map: HashMap<i64, i64> = HashMap::new();
+    for src in &snapshot.tags {
+        if let Some(found) = existing_tags
+            .iter()
+            .find(|t| t.name.trim() == src.name.trim())
+        {
+            tag_id_map.insert(src.id, found.id);
+        } else {
+            let created = create_tag(pool, user, ledger_id, src.name.clone()).await?;
+            tag_id_map.insert(src.id, created.id);
+            result.restored_tags += 1;
+        }
+    }
+
+    // 4. Restore transactions idempotently (non-refunds first, then refunds)
+    let mut tx_id_map: HashMap<i64, i64> = HashMap::new();
+    for pass_refunds in [false, true] {
+        for src in &snapshot.transactions {
+            if (src.tx_type == "refund") != pass_refunds {
+                continue;
+            }
+            if src.amount_cents <= 0 {
+                continue;
+            }
+            let cu_opt = src
+                .client_uuid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let existing_id: Option<i64> = if let Some(ref cu) = cu_opt {
+                sqlx::query_scalar(
+                    "SELECT id FROM transactions WHERE ledger_id = ? AND client_uuid = ?",
+                )
+                .bind(ledger_id)
+                .bind(cu)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("恢复检查重复失败: {}", e))?
+            } else {
+                sqlx::query_scalar(
+                    "SELECT id FROM transactions WHERE ledger_id = ? AND occurred_at = ? AND tx_type = ? AND amount_cents = ? AND merchant = ? AND note = ? LIMIT 1",
+                )
+                .bind(ledger_id)
+                .bind(&src.occurred_at_utc)
+                .bind(&src.tx_type)
+                .bind(src.amount_cents)
+                .bind(&src.merchant)
+                .bind(&src.note)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("恢复指纹查重失败: {}", e))?
+            };
+
+            if let Some(eid) = existing_id {
+                tx_id_map.insert(src.id, eid);
+                result.skipped_existing += 1;
+                continue;
+            }
+
+            let mapped_acc = src.account_id.and_then(|aid| acc_id_map.get(&aid).copied());
+            let mapped_to_acc = src
+                .to_account_id
+                .and_then(|aid| acc_id_map.get(&aid).copied());
+            let mapped_cat = src
+                .category_id
+                .and_then(|cid| cat_id_map.get(&cid).copied());
+            let mapped_refund_of = src
+                .refund_of_transaction_id
+                .and_then(|rid| tx_id_map.get(&rid).copied());
+            let occurred_at = if !src.occurred_at_utc.trim().is_empty() {
+                src.occurred_at_utc.clone()
+            } else if !src.occurred_local.trim().is_empty() {
+                local_str_to_utc_rfc3339(&src.occurred_local, &user.timezone)?
+            } else {
+                now.clone()
+            };
+            let final_uuid = cu_opt.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let status = if matches!(src.status.as_str(), "confirmed" | "pending" | "ignored") {
+                src.status.as_str()
+            } else {
+                "confirmed"
+            };
+            let source = if matches!(
+                src.source.as_str(),
+                "manual" | "email_rule" | "email_llm" | "webhook"
+            ) {
+                src.source.as_str()
+            } else {
+                "manual"
+            };
+
+            let res = sqlx::query(
+                r#"
+                INSERT INTO transactions (
+                    ledger_id, created_by_user_id, account_id, to_account_id, category_id,
+                    tx_type, amount_cents, discount_cents, currency, occurred_at, merchant, note,
+                    source, status, include_in_stats, refund_of_transaction_id,
+                    client_uuid, version, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(ledger_id)
+            .bind(user.id)
+            .bind(mapped_acc)
+            .bind(mapped_to_acc)
+            .bind(mapped_cat)
+            .bind(&src.tx_type)
+            .bind(src.amount_cents)
+            .bind(src.discount_cents.max(0))
+            .bind(if src.currency.trim().is_empty() {
+                "CNY"
+            } else {
+                src.currency.trim()
+            })
+            .bind(&occurred_at)
+            .bind(&src.merchant)
+            .bind(&src.note)
+            .bind(source)
+            .bind(status)
+            .bind(if src.include_in_stats { 1 } else { 0 })
+            .bind(mapped_refund_of)
+            .bind(&final_uuid)
+            .bind(src.version.max(1))
+            .bind(&now)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("恢复流水失败: {}", e))?;
+
+            let new_tx_id = res.last_insert_rowid();
+            tx_id_map.insert(src.id, new_tx_id);
+
+            for tg in &src.tags {
+                let mapped_tag = if let Some(&tid) = tag_id_map.get(&tg.id) {
+                    Some(tid)
+                } else if let Ok(created) =
+                    create_tag(pool, user, ledger_id, tg.name.clone()).await
+                {
+                    tag_id_map.insert(tg.id, created.id);
+                    Some(created.id)
+                } else {
+                    None
+                };
+                if let Some(tid) = mapped_tag {
+                    let _ = sqlx::query(
+                        "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)",
+                    )
+                    .bind(new_tx_id)
+                    .bind(tid)
+                    .execute(pool)
+                    .await;
+                }
+            }
+            result.restored_transactions += 1;
+        }
+    }
+
+    crate::server::realtime::publish_ledger_change(ledger_id, "transactions");
+    Ok(result)
 }
 
 pub async fn confirm_transaction(
@@ -2053,7 +2648,10 @@ pub async fn get_account_detail(
             t.possible_duplicate_of,
             t.raw_message_id,
             rm.parse_method,
-            rm.matched_rule
+            rm.matched_rule,
+            t.client_uuid,
+            t.version,
+            t.updated_at
         FROM transactions t
         LEFT JOIN accounts a ON a.id = t.account_id
         LEFT JOIN accounts a2 ON a2.id = t.to_account_id
@@ -2119,6 +2717,10 @@ pub async fn get_account_detail(
             raw_message_id: r.get("raw_message_id"),
             parse_method: r.get("parse_method"),
             matched_rule: r.get("matched_rule"),
+            client_uuid: r.get("client_uuid"),
+            version: r.get("version"),
+            updated_at_utc: r.get("updated_at"),
+            offline_pending: false,
         };
 
         let delta = match tx.tx_type.as_str() {
@@ -2629,6 +3231,8 @@ mod tests {
                 include_in_stats: true,
                 tag_ids: vec![],
                 refund_of_transaction_id: None,
+                client_uuid: None,
+                expected_version: None,
             },
         )
         .await
@@ -2653,6 +3257,8 @@ mod tests {
                 include_in_stats: true,
                 tag_ids: vec![],
                 refund_of_transaction_id: None,
+                client_uuid: None,
+                expected_version: None,
             },
         )
         .await
@@ -2693,6 +3299,8 @@ mod tests {
                 include_in_stats: true,
                 tag_ids: vec![],
                 refund_of_transaction_id: Some(refund_id),
+                client_uuid: None,
+                expected_version: None,
             },
         )
         .await;
@@ -2717,6 +3325,8 @@ mod tests {
                 include_in_stats: true,
                 tag_ids: vec![],
                 refund_of_transaction_id: Some(expense_id),
+                client_uuid: None,
+                expected_version: None,
             },
         )
         .await
@@ -2781,6 +3391,8 @@ mod tests {
                 include_in_stats: true,
                 tag_ids: vec![],
                 refund_of_transaction_id: None,
+                client_uuid: None,
+                expected_version: None,
             },
         )
         .await
@@ -2815,9 +3427,168 @@ mod tests {
                 include_in_stats: true,
                 tag_ids: vec![],
                 refund_of_transaction_id: None,
+                client_uuid: None,
+                expected_version: None,
             },
         )
         .await;
         assert!(neg_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_offline_sync_idempotency_conflict_and_snapshot_restore() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("connect memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+
+        let now = Utc::now().to_rfc3339();
+        let user_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, display_name, timezone, is_admin, created_at, updated_at)
+             VALUES ('bob', 'hash', 'Bob', 'Asia/Shanghai', 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("insert user")
+        .last_insert_rowid();
+
+        let ledger_id = create_ledger_with_defaults(&pool, user_id, "主账本", "CNY")
+            .await
+            .expect("create ledger");
+        let user = UserInfo {
+            id: user_id,
+            username: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+            is_admin: true,
+            ledgers: vec![],
+        };
+
+        let accounts = list_accounts(&pool, &user, ledger_id).await.unwrap();
+        let categories = list_categories(&pool, &user, ledger_id).await.unwrap();
+        let acc_id = accounts[0].id;
+        let exp_cat_id = categories.iter().find(|c| c.kind == "expense").unwrap().id;
+
+        // 1. Idempotent offline creation with same client_uuid
+        let input = SaveTransactionInput {
+            id: None,
+            ledger_id,
+            account_id: Some(acc_id),
+            to_account_id: None,
+            category_id: Some(exp_cat_id),
+            tx_type: "expense".to_string(),
+            amount_cents: 4200,
+            discount_cents: 300,
+            occurred_local: "2026-12-15T10:30".to_string(),
+            merchant: "离线咖啡".to_string(),
+            note: "地铁里记账".to_string(),
+            include_in_stats: true,
+            tag_ids: vec![],
+            refund_of_transaction_id: None,
+            client_uuid: Some("uuid-offline-001".to_string()),
+            expected_version: None,
+        };
+        let first = save_transaction_with_conflict(&pool, &user, input.clone())
+            .await
+            .expect("first save");
+        assert!(!first.conflict);
+        assert_eq!(first.version, 1);
+
+        let second = save_transaction_with_conflict(&pool, &user, input)
+            .await
+            .expect("duplicate save");
+        assert!(!second.conflict);
+        assert_eq!(second.id, first.id);
+
+        // 2. Concurrent update: device A updates v1 -> v2
+        let update_a = save_transaction_with_conflict(
+            &pool,
+            &user,
+            SaveTransactionInput {
+                id: Some(first.id),
+                ledger_id,
+                account_id: Some(acc_id),
+                to_account_id: None,
+                category_id: Some(exp_cat_id),
+                tx_type: "expense".to_string(),
+                amount_cents: 4500,
+                discount_cents: 300,
+                occurred_local: "2026-12-15T10:30".to_string(),
+                merchant: "离线咖啡".to_string(),
+                note: "A设备改价".to_string(),
+                include_in_stats: true,
+                tag_ids: vec![],
+                refund_of_transaction_id: None,
+                client_uuid: Some("uuid-offline-001".to_string()),
+                expected_version: Some(1),
+            },
+        )
+        .await
+        .expect("update A");
+        assert!(!update_a.conflict);
+        assert_eq!(update_a.version, 2);
+
+        // 3. Stale device B tries to update based on v1 -> conflict!
+        let update_b = save_transaction_with_conflict(
+            &pool,
+            &user,
+            SaveTransactionInput {
+                id: Some(first.id),
+                ledger_id,
+                account_id: Some(acc_id),
+                to_account_id: None,
+                category_id: Some(exp_cat_id),
+                tx_type: "expense".to_string(),
+                amount_cents: 4100,
+                discount_cents: 300,
+                occurred_local: "2026-12-15T10:30".to_string(),
+                merchant: "离线咖啡".to_string(),
+                note: "B设备离线改价".to_string(),
+                include_in_stats: true,
+                tag_ids: vec![],
+                refund_of_transaction_id: None,
+                client_uuid: Some("uuid-offline-001".to_string()),
+                expected_version: Some(1),
+            },
+        )
+        .await
+        .expect("conflict check");
+        assert!(update_b.conflict);
+        assert_eq!(update_b.version, 2);
+        assert_eq!(
+            update_b.server_tx.as_ref().map(|s| s.amount_cents),
+            Some(4500)
+        );
+
+        // 4. Snapshot pull & distributed disaster-recovery restore into a fresh ledger
+        let snapshot = pull_ledger_snapshot(&pool, &user, ledger_id, None)
+            .await
+            .expect("pull snapshot");
+        assert_eq!(snapshot.transactions.len(), 1);
+        assert_eq!(snapshot.transactions[0].amount_cents, 4500);
+        assert_eq!(snapshot.transactions[0].discount_cents, 300);
+
+        let recovered_ledger = create_ledger_with_defaults(&pool, user_id, "灾备新账本", "CNY")
+            .await
+            .expect("create target ledger");
+        let r1 = restore_ledger_snapshot(&pool, &user, recovered_ledger, snapshot.clone())
+            .await
+            .expect("restore snapshot 1");
+        assert_eq!(r1.restored_transactions, 1);
+        assert_eq!(r1.skipped_existing, 0);
+
+        // Re-running restore is completely idempotent
+        let r2 = restore_ledger_snapshot(&pool, &user, recovered_ledger, snapshot)
+            .await
+            .expect("restore snapshot 2");
+        assert_eq!(r2.restored_transactions, 0);
+        assert_eq!(r2.skipped_existing, 1);
     }
 }

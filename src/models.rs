@@ -254,6 +254,19 @@ pub struct TransactionDto {
     pub parse_method: Option<String>,
     #[serde(default)]
     pub matched_rule: Option<String>,
+    #[serde(default)]
+    pub client_uuid: Option<String>,
+    #[serde(default = "default_tx_version")]
+    pub version: i64,
+    #[serde(default)]
+    pub updated_at_utc: String,
+    /// Client-only marker for locally queued offline mutations awaiting server sync
+    #[serde(default)]
+    pub offline_pending: bool,
+}
+
+fn default_tx_version() -> i64 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -297,6 +310,39 @@ pub struct SaveTransactionInput {
     pub include_in_stats: bool,
     pub tag_ids: Vec<i64>,
     pub refund_of_transaction_id: Option<i64>,
+    #[serde(default)]
+    pub client_uuid: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SaveTransactionOutcomeDto {
+    pub id: i64,
+    pub version: i64,
+    pub conflict: bool,
+    pub conflict_message: Option<String>,
+    pub server_tx: Option<TransactionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LedgerSyncSnapshotDto {
+    pub ledger_id: i64,
+    pub synced_at_utc: String,
+    pub is_incremental: bool,
+    pub accounts: Vec<AccountDto>,
+    pub categories: Vec<CategoryDto>,
+    pub tags: Vec<TagDto>,
+    pub transactions: Vec<TransactionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RestoreSnapshotResultDto {
+    pub restored_accounts: i64,
+    pub restored_categories: i64,
+    pub restored_tags: i64,
+    pub restored_transactions: i64,
+    pub skipped_existing: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

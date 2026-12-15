@@ -4,6 +4,7 @@ mod drawer_pages;
 mod editor;
 mod home;
 mod icons;
+mod offline;
 mod stats;
 
 use dioxus::prelude::*;
@@ -24,6 +25,7 @@ use crate::ui::drawer_pages::{
 use crate::ui::editor::{RefundSheet, TransactionEditorView};
 use crate::ui::home::{format_money_or_mask, TransactionListView};
 use crate::ui::icons::Icon;
+use crate::ui::offline::ConflictResolverModal;
 use crate::ui::stats::StatsPageView;
 
 const FAVICON: Asset = asset!("/assets/favicon.png");
@@ -100,14 +102,31 @@ pub fn App() -> Element {
     let mut current_user = use_signal(|| Option::<UserInfo>::None);
     let mut auth_checked = use_signal(|| false);
     let mut has_users = use_signal(|| true);
+    let mut boot_offline = use_signal(|| false);
 
     use_effect(move || {
         spawn(async move {
             if let Ok(exists) = api::has_any_user().await {
                 has_users.set(exists);
             }
-            if let Ok(user) = api::get_current_user().await {
-                current_user.set(user);
+            match api::get_current_user().await {
+                Ok(Some(user)) => {
+                    offline::save_cached_user(&user).await;
+                    boot_offline.set(false);
+                    current_user.set(Some(user));
+                }
+                Ok(None) => {
+                    offline::clear_cached_user().await;
+                    boot_offline.set(false);
+                    current_user.set(None);
+                }
+                Err(_) => {
+                    // Server unreachable or offline: fall back to cached user session
+                    if let Some(cached) = offline::get_cached_user().await {
+                        boot_offline.set(true);
+                        current_user.set(Some(cached));
+                    }
+                }
             }
             auth_checked.set(true);
         });
@@ -122,6 +141,7 @@ pub fn App() -> Element {
         document::Meta { name: "apple-mobile-web-app-status-bar-style", content: "default" }
         document::Meta { name: "apple-mobile-web-app-title", content: "乐乐记账" }
         document::Stylesheet { href: MAIN_CSS }
+        document::Script { src: "/offline-store.js" }
         document::Script {
             "if ('serviceWorker' in navigator) {{ window.addEventListener('load', function() {{ navigator.serviceWorker.register('/sw.js').catch(function() {{}}); }}); }}"
         }
@@ -144,11 +164,13 @@ pub fn App() -> Element {
             } else if let Some(user) = current_user() {
                 MainWorkspace {
                     user,
+                    initial_offline: boot_offline(),
                     theme: theme(),
                     on_toggle_theme: move |_| theme.set(theme().next()),
                     on_refresh_user: move |_| {
                         spawn(async move {
                             if let Ok(Some(fresh)) = api::get_current_user().await {
+                                offline::save_cached_user(&fresh).await;
                                 current_user.set(Some(fresh));
                             }
                         });
@@ -156,6 +178,7 @@ pub fn App() -> Element {
                     on_logout: move |_| {
                         spawn(async move {
                             let _ = api::logout_user().await;
+                            offline::clear_cached_user().await;
                             current_user.set(None);
                         });
                     },
@@ -165,6 +188,10 @@ pub fn App() -> Element {
                     initial_register_mode: !has_users(),
                     on_authenticated: move |u: UserInfo| {
                         has_users.set(true);
+                        let u_cache = u.clone();
+                        spawn(async move {
+                            offline::save_cached_user(&u_cache).await;
+                        });
                         current_user.set(Some(u));
                     },
                 }
@@ -295,6 +322,7 @@ fn AuthPage(initial_register_mode: bool, on_authenticated: EventHandler<UserInfo
 #[component]
 fn MainWorkspace(
     user: UserInfo,
+    initial_offline: bool,
     theme: ThemeMode,
     on_toggle_theme: EventHandler<()>,
     on_refresh_user: EventHandler<()>,
@@ -332,6 +360,11 @@ fn MainWorkspace(
     let mut stats = use_signal(StatsOverviewDto::default);
     let mut refresh_nonce = use_signal(|| 0u64);
     let mut ledgers_sync_nonce = use_signal(|| 0u64);
+    let mut is_offline = use_signal(move || initial_offline);
+    let mut outbox_ops = use_signal(Vec::<offline::OutboxOp>::new);
+    let mut syncing_outbox = use_signal(|| false);
+    let mut show_conflict_modal = use_signal(|| false);
+    let user_display_name = user.display_name.clone();
 
     // Modals & sub-views
     let mut show_tx_sheet = use_signal(|| false);
@@ -350,6 +383,29 @@ fn MainWorkspace(
                 cur_year.set(y);
                 cur_month.set(m);
                 default_dt_input.set(dt_str);
+                refresh_nonce.set(refresh_nonce() + 1);
+            } else if let Ok(val) = document::eval(
+                r#"
+                var d = new Date();
+                var p = function(n) { return String(n).padStart(2, '0'); };
+                return {
+                    y: d.getFullYear(),
+                    m: d.getMonth() + 1,
+                    dt: d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes())
+                };
+                "#,
+            )
+            .await
+            {
+                if let Some(y) = val.get("y").and_then(|v| v.as_i64()) {
+                    cur_year.set(y as i32);
+                }
+                if let Some(m) = val.get("m").and_then(|v| v.as_u64()) {
+                    cur_month.set(m as u32);
+                }
+                if let Some(dt) = val.get("dt").and_then(|v| v.as_str()) {
+                    default_dt_input.set(dt.to_string());
+                }
                 refresh_nonce.set(refresh_nonce() + 1);
             }
             if let Ok(val) = document::eval(
@@ -431,14 +487,20 @@ fn MainWorkspace(
                         schedule('network_online', null);
                     }
 
+                    function onOffline() {
+                        schedule('network_offline', null);
+                    }
+
                     document.addEventListener('visibilitychange', onVisibilityChange);
                     window.addEventListener('online', onOnline);
+                    window.addEventListener('offline', onOffline);
 
                     window.__leleRealtimeCleanup = function() {
                         if (timer) { clearTimeout(timer); timer = null; }
                         if (es) { try { es.close(); } catch (_) {} es = null; }
                         document.removeEventListener('visibilitychange', onVisibilityChange);
                         window.removeEventListener('online', onOnline);
+                        window.removeEventListener('offline', onOffline);
                     };
                 })();
                 "#,
@@ -465,6 +527,9 @@ fn MainWorkspace(
                             refresh_nonce.set(next_r);
                         }
                     }
+                    "network_offline" => {
+                        is_offline.set(true);
+                    }
                     _ => {
                         let next_r = *refresh_nonce.peek() + 1;
                         refresh_nonce.set(next_r);
@@ -480,6 +545,7 @@ fn MainWorkspace(
         );
     });
 
+    let created_by_for_effect = user_display_name.clone();
     use_effect(move || {
         let lid = active_ledger_id();
         let y = cur_year();
@@ -487,39 +553,100 @@ fn MainWorkspace(
         let dim = stats_dim();
         let _nonce = refresh_nonce();
         let aid_opt = selected_account_id();
+        let created_by = created_by_for_effect.clone();
         spawn(async move {
-            if let Ok(s) = api::get_monthly_summary(lid, y, m).await {
-                summary.set(s);
+            let mut ops = offline::list_outbox(Some(lid)).await;
+            let has_pending = ops.iter().any(|o| o.status != "conflict");
+            let browser_online = offline::is_navigator_online().await;
+
+            if browser_online && has_pending && !*syncing_outbox.peek() {
+                syncing_outbox.set(true);
+                let _ = offline::sync_outbox_for_ledger(lid).await;
+                syncing_outbox.set(false);
+                ops = offline::list_outbox(Some(lid)).await;
             }
-            if let Ok(txs) = api::list_transactions(lid, Some(y), Some(m), None).await {
-                transactions.set(txs);
-            }
-            if let Ok(ptxs) =
-                api::list_transactions(lid, None, None, Some("pending".to_string())).await
-            {
-                pending_txs.set(ptxs);
-            }
-            if let Ok(accs) = api::list_accounts(lid).await {
-                accounts.set(accs);
-            }
-            if let Ok(cats) = api::list_categories(lid).await {
-                categories.set(cats);
-            }
-            if let Ok(tgs) = api::list_tags(lid).await {
-                tags.set(tgs);
-            }
-            if let Ok(st) = api::get_stats_overview(lid, y, m, dim).await {
-                stats.set(st);
-            }
-            if let Some(aid) = aid_opt {
-                if let Ok(detail) = api::get_account_detail(lid, aid).await {
-                    account_detail.set(Some(detail));
-                } else {
-                    account_detail.set(None);
-                    selected_account_id.set(None);
-                }
+            outbox_ops.set(ops.clone());
+
+            let server_txs_res = if browser_online {
+                api::list_transactions(lid, Some(y), Some(m), None).await
             } else {
-                account_detail.set(None);
+                Err(ServerFnError::new("offline"))
+            };
+
+            match server_txs_res {
+                Ok(txs) => {
+                    is_offline.set(false);
+                    let accs = api::list_accounts(lid).await.unwrap_or_default();
+                    let cats = api::list_categories(lid).await.unwrap_or_default();
+                    let tgs = api::list_tags(lid).await.unwrap_or_default();
+                    accounts.set(accs.clone());
+                    categories.set(cats.clone());
+                    tags.set(tgs.clone());
+
+                    let merged = offline::merge_outbox_into_month_txs(
+                        txs,
+                        &ops,
+                        &accs,
+                        &cats,
+                        &tgs,
+                        y,
+                        m,
+                        &created_by,
+                    );
+                    transactions.set(merged.clone());
+
+                    if ops.is_empty() {
+                        if let Ok(s) = api::get_monthly_summary(lid, y, m).await {
+                            summary.set(s);
+                        }
+                    } else {
+                        summary.set(offline::compute_monthly_summary_local(y, m, &merged));
+                    }
+                    if let Ok(ptxs) =
+                        api::list_transactions(lid, None, None, Some("pending".to_string())).await
+                    {
+                        pending_txs.set(ptxs);
+                    }
+                    if let Ok(st) = api::get_stats_overview(lid, y, m, dim).await {
+                        stats.set(st);
+                    }
+                    if let Some(aid) = aid_opt {
+                        if let Ok(detail) = api::get_account_detail(lid, aid).await {
+                            account_detail.set(Some(detail));
+                        } else {
+                            account_detail.set(None);
+                            selected_account_id.set(None);
+                        }
+                    } else {
+                        account_detail.set(None);
+                    }
+
+                    // Keep full local mirror fresh in IndexedDB for offline access & disaster recovery
+                    if let Ok(full_snap) = api::pull_ledger_snapshot(lid, None).await {
+                        offline::save_snapshot(&full_snap).await;
+                    }
+                }
+                Err(_) => {
+                    is_offline.set(true);
+                    if let Some(snap) = offline::get_snapshot(lid).await {
+                        accounts.set(snap.accounts.clone());
+                        categories.set(snap.categories.clone());
+                        tags.set(snap.tags.clone());
+                        let month_base = offline::filter_snapshot_month_txs(&snap, y, m);
+                        let merged = offline::merge_outbox_into_month_txs(
+                            month_base,
+                            &ops,
+                            &snap.accounts,
+                            &snap.categories,
+                            &snap.tags,
+                            y,
+                            m,
+                            &created_by,
+                        );
+                        summary.set(offline::compute_monthly_summary_local(y, m, &merged));
+                        transactions.set(merged);
+                    }
+                }
             }
         });
     });
@@ -575,15 +702,7 @@ fn MainWorkspace(
                             title: "菜单",
                             onclick: move |_| drawer_open.set(true),
                             Icon { name: "menu", size: 20 }
-                            if is_read_only_ledger {
-                            div {
-                                class: "card",
-                                style: "padding:10px 14px;font-size:12px;color:var(--text-muted);background:var(--surface-muted);",
-                                "当前账本为只读模式（viewer），可浏览明细与统计，无法新增或修改账单。"
-                            }
-                        }
-
-                        if summary().pending_count > 0 {
+                            if summary().pending_count > 0 {
                                 span { class: "menu-dot" }
                             }
                         }
@@ -741,6 +860,58 @@ fn MainWorkspace(
                             }
                         }
 
+                        {
+                            let all_ops = outbox_ops();
+                            let conflict_cnt = all_ops.iter().filter(|o| o.status == "conflict").count();
+                            let pending_sync_cnt = all_ops.iter().filter(|o| o.status != "conflict").count();
+                            rsx! {
+                                if conflict_cnt > 0 {
+                                    div {
+                                        class: "pending-banner",
+                                        style: "background:rgba(225,29,72,0.12);border-color:rgba(225,29,72,0.35);color:var(--expense);",
+                                        onclick: move |_| show_conflict_modal.set(true),
+                                        span { style: "display:inline-flex;align-items:center;gap:6px;",
+                                            Icon { name: "bell", size: 15 }
+                                            "有 {conflict_cnt} 笔离线同步冲突待手动解决"
+                                        }
+                                        span { style: "display:inline-flex;align-items:center;",
+                                            "去处理"
+                                            Icon { name: "chevron-right", size: 15 }
+                                        }
+                                    }
+                                }
+                                if is_offline() || pending_sync_cnt > 0 {
+                                    div {
+                                        class: "card",
+                                        style: "padding:9px 12px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;background:var(--primary-soft);border-color:var(--primary);color:var(--text);",
+                                        span {
+                                            if is_offline() {
+                                                if pending_sync_cnt > 0 {
+                                                    "离线模式 · 本机待同步 {pending_sync_cnt} 笔（联网后自动合并）"
+                                                } else {
+                                                    "离线模式 · 正在浏览本机离线镜像，可正常记账"
+                                                }
+                                            } else {
+                                                "本机有 {pending_sync_cnt} 笔离线账单待同步"
+                                            }
+                                        }
+                                        if !is_offline() && pending_sync_cnt > 0 {
+                                            button {
+                                                r#type: "button",
+                                                class: "btn btn-primary",
+                                                style: "padding:4px 10px;font-size:11px;border-radius:999px;flex-shrink:0;",
+                                                disabled: syncing_outbox(),
+                                                onclick: move |_| {
+                                                    refresh_nonce.set(refresh_nonce() + 1);
+                                                },
+                                                if syncing_outbox() { "同步中..." } else { "立即同步" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if summary().pending_count > 0 {
                             div {
                                 class: "pending-banner",
@@ -875,14 +1046,6 @@ fn MainWorkspace(
                             Icon { name: "bot", size: 17 }
                             "自动记账 · 待核对"
                         }
-                        if is_read_only_ledger {
-                            div {
-                                class: "card",
-                                style: "padding:10px 14px;font-size:12px;color:var(--text-muted);background:var(--surface-muted);",
-                                "当前账本为只读模式（viewer），可浏览明细与统计，无法新增或修改账单。"
-                            }
-                        }
-
                         if summary().pending_count > 0 {
                             span { class: "badge badge-pending", "{summary().pending_count}" }
                         }
@@ -1013,6 +1176,30 @@ fn MainWorkspace(
                     show_add_account_sheet.set(false);
                     refresh_nonce.set(refresh_nonce() + 1);
                 },
+            }
+        }
+
+        if show_conflict_modal() {
+            {
+                let conflict_list: Vec<offline::OutboxOp> = outbox_ops()
+                    .into_iter()
+                    .filter(|o| o.status == "conflict")
+                    .collect();
+                if conflict_list.is_empty() {
+                    rsx! {}
+                } else {
+                    rsx! {
+                        ConflictResolverModal {
+                            conflicts: conflict_list,
+                            accounts: accounts(),
+                            categories: categories(),
+                            on_close: move |_| show_conflict_modal.set(false),
+                            on_resolved: move |_| {
+                                refresh_nonce.set(refresh_nonce() + 1);
+                            },
+                        }
+                    }
+                }
             }
         }
 

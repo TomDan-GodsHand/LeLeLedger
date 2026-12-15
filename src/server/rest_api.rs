@@ -546,6 +546,8 @@ async fn api_create_transaction(
         include_in_stats: body.include_in_stats.unwrap_or(true),
         tag_ids: body.tag_ids.unwrap_or_default(),
         refund_of_transaction_id: body.refund_of_transaction_id,
+        client_uuid: None,
+        expected_version: None,
     };
     match ledger::save_transaction(pool, &principal.user, input).await {
         Ok(id) => no_store_json(StatusCode::CREATED, json!({ "id": id })),
@@ -582,6 +584,8 @@ async fn api_update_transaction(
         include_in_stats: body.include_in_stats.unwrap_or(true),
         tag_ids: body.tag_ids.unwrap_or_default(),
         refund_of_transaction_id: body.refund_of_transaction_id,
+        client_uuid: None,
+        expected_version: None,
     };
     match ledger::save_transaction(pool, &principal.user, input).await {
         Ok(id) => no_store_json(StatusCode::OK, json!({ "id": id, "updated": true })),

@@ -1788,6 +1788,8 @@ pub fn QuickRepaymentSheet(
             include_in_stats: false,
             tag_ids: Vec::new(),
             refund_of_transaction_id: None,
+            client_uuid: None,
+            expected_version: None,
         };
         saving.set(true);
         spawn(async move {

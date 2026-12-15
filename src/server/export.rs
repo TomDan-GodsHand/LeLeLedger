@@ -252,6 +252,10 @@ mod tests {
             raw_message_id: None,
             parse_method: None,
             matched_rule: None,
+            client_uuid: None,
+            version: 1,
+            updated_at_utc: String::new(),
+            offline_pending: false,
         };
         let csv = render_transactions_csv(&[tx]);
         assert!(csv.starts_with('\u{FEFF}'));
