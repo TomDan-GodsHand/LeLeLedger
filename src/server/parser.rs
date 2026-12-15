@@ -118,9 +118,9 @@ fn parse_amount_str(raw: &str) -> Option<i64> {
 
 fn extract_generic_amount(text: &str) -> Option<i64> {
     let patterns = [
-        r"(?:人民币|RMB|CNY|¥|￥)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
-        r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*元",
-        r"(?:支出|消费|支付|扣款|转出|转入|入账|收入|退款|退货|还款|金额|收款|付款)[^\d\r\n尾账卡]{0,6}([0-9][0-9,]*\.[0-9]{1,2})",
+        r"(?:人民币|RMB|CNY|¥|￥)\s*[-+]?([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        r"[-+]?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*元",
+        r"(?:支出|消费|支付|扣款|转出|转支|转入|转存|入账|收入|退款|退货|还款|金额|收款|付款)[^\d\r\n尾账卡]{0,8}[-+]?([0-9][0-9,]*\.[0-9]{1,2})",
     ];
     for pat in patterns {
         if let Ok(re) = Regex::new(pat)
@@ -145,7 +145,7 @@ fn extract_month_day_time(text: &str, reference_utc: DateTime<Utc>, tz_str: &str
     let tz = parse_user_tz(tz_str);
     let ref_local = reference_utc.with_timezone(&tz);
 
-    if let Ok(re) = Regex::new(r"(\d{2})月(\d{2})日\s*(\d{2}):(\d{2})")
+    if let Ok(re) = Regex::new(r"(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})")
         && let Some(cap) = re.captures(text)
     {
         let mo: u32 = cap[1].parse().unwrap_or(ref_local.month());
@@ -560,10 +560,72 @@ pub fn parse_bills_core(
         }
     }
 
+    // 3b. Built-in rule: Agricultural Bank of China (中国农业银行) SMS/email single-tx format
+    // Example: 【中国农业银行】您尾号5575账户12月15日17:29向黄商完成转支交易人民币-4090.00，余额7.09，详见掌银。
+    if let Ok(re) = Regex::new(
+        r"【中国农业银行】.*?尾号(\d{4})账户(\d{1,2}月\d{1,2}日\s*\d{1,2}:\d{2})(?:(?:向|由|从|在)(.+?))?完成(.+?)交易(?:人民币|RMB|CNY)\s*([-+]?[0-9,]+(?:\.[0-9]{1,2})?)",
+    ) && let Some(cap) = re.captures(&combined)
+    {
+        let last4 = cap[1].to_string();
+        let action = cap[4].trim();
+        let raw_amt = cap[5].trim();
+        let is_pos = raw_amt.starts_with('+');
+        let unsigned_amt = raw_amt.trim_start_matches(['-', '+']);
+        if let Some(amount_cents) = parse_amount_str(unsigned_amt) {
+            let tx_type = if action.contains("退货") || action.contains("退款") || action.contains("冲正") {
+                "refund"
+            } else if action.contains("还款") {
+                "transfer"
+            } else if is_pos
+                || action.contains("转存")
+                || action.contains("入账")
+                || action.contains("转入")
+                || action.contains("工资")
+                || action.contains("收款")
+                || action.contains("收入")
+                || action.contains("结息")
+            {
+                "income"
+            } else {
+                "expense"
+            }
+            .to_string();
+
+            let merchant = cap
+                .get(3)
+                .map(|m| m.as_str().trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if action.is_empty() {
+                        "农行交易".to_string()
+                    } else {
+                        action.to_string()
+                    }
+                });
+
+            return vec![ParsedBill {
+                parse_method: "builtin_regex".to_string(),
+                matched_rule: "内置规则: 中国农业银行动账".to_string(),
+                tx_type,
+                amount_cents,
+                last4: Some(last4),
+                merchant,
+                occurred_at_utc: extract_month_day_time(&combined, received_at_utc, tz_str),
+                suggested_tags: detect_tags(&combined),
+                suggested_category_hint: guess_category_hint(&combined),
+                forced_account_id: None,
+                forced_category_id: None,
+                auto_confirm: false,
+                note: None,
+            }];
+        }
+    }
+
     // 4. Built-in generic bank / credit card / Alipay / WeChat notification rule
     let has_finance_keyword = [
         "消费", "支出", "付款", "扣款", "快捷支付", "刷卡", "交易", "入账", "收入", "工资", "退款",
-        "退货", "还款", "转出", "转入", "微信支付", "支付宝",
+        "退货", "还款", "转出", "转支", "转入", "转存", "微信支付", "支付宝",
     ]
     .iter()
     .any(|k| combined.contains(k));
@@ -577,6 +639,7 @@ pub fn parse_bills_core(
             || combined.contains("收入")
             || combined.contains("工资")
             || combined.contains("收款")
+            || combined.contains("转存")
         {
             "income"
         } else {
@@ -1313,5 +1376,66 @@ RMB -18.00
 
         assert_eq!(bills[2].amount_cents, 1800);
         assert_eq!(bills[2].tx_type, "refund");
+    }
+
+    #[test]
+    fn test_parse_abc_real_sms_sample() {
+        let body = "【中国农业银行】您尾号5575账户12月15日17:29向黄商完成转支交易人民币-4090.00，余额7.09，详见掌银。";
+        let res = parse_message_core(
+            "95599",
+            "",
+            body,
+            Utc::now(),
+            "Asia/Shanghai",
+            &[],
+        )
+        .expect("should parse ABC SMS");
+        assert_eq!(res.parse_method, "builtin_regex");
+        assert_eq!(res.matched_rule, "内置规则: 中国农业银行动账");
+        assert_eq!(res.tx_type, "expense");
+        assert_eq!(res.amount_cents, 409000);
+        assert_eq!(res.last4.as_deref(), Some("5575"));
+        assert_eq!(res.merchant, "黄商");
+
+        // Custom rule should also extract signed RMB amounts like 人民币-4090.00
+        let custom_rules = vec![DbRule {
+            name: "农行转支".to_string(),
+            sender_pattern: None,
+            subject_pattern: None,
+            body_pattern: Some("【中国农业银行】.*转支".to_string()),
+            tx_type: "transfer".to_string(),
+            account_id: Some(7),
+            category_id: None,
+            auto_confirm: false,
+        }];
+        let custom_res = parse_message_core(
+            "95599",
+            "农行短信",
+            body,
+            Utc::now(),
+            "Asia/Shanghai",
+            &custom_rules,
+        )
+        .expect("custom rule should parse ABC SMS");
+        assert_eq!(custom_res.parse_method, "custom_rule");
+        assert_eq!(custom_res.tx_type, "transfer");
+        assert_eq!(custom_res.amount_cents, 409000);
+        assert_eq!(custom_res.last4.as_deref(), Some("5575"));
+        assert_eq!(custom_res.forced_account_id, Some(7));
+
+        // Income (转存 + positive amount)
+        let income_body = "【中国农业银行】您尾号5575账户12月15日18:05由张三完成转存交易人民币+500.00，余额507.09，详见掌银。";
+        let income_res = parse_message_core(
+            "95599",
+            "",
+            income_body,
+            Utc::now(),
+            "Asia/Shanghai",
+            &[],
+        )
+        .expect("should parse ABC income SMS");
+        assert_eq!(income_res.tx_type, "income");
+        assert_eq!(income_res.amount_cents, 50000);
+        assert_eq!(income_res.merchant, "张三");
     }
 }
