@@ -66,6 +66,7 @@ struct SaveTxBody {
     category_id: Option<i64>,
     tx_type: String,
     amount_cents: i64,
+    discount_cents: Option<i64>,
     /// RFC 3339 timestamp with offset (e.g. "2026-12-09T12:00:00+08:00") or local "YYYY-MM-DD HH:MM"
     occurred_at: Option<String>,
     merchant: Option<String>,
@@ -538,6 +539,7 @@ async fn api_create_transaction(
         category_id: body.category_id,
         tx_type: body.tx_type,
         amount_cents: body.amount_cents,
+        discount_cents: body.discount_cents.unwrap_or(0),
         occurred_local,
         merchant: body.merchant.unwrap_or_default(),
         note: body.note.unwrap_or_default(),
@@ -573,6 +575,7 @@ async fn api_update_transaction(
         category_id: body.category_id,
         tx_type: body.tx_type,
         amount_cents: body.amount_cents,
+        discount_cents: body.discount_cents.unwrap_or(0),
         occurred_local,
         merchant: body.merchant.unwrap_or_default(),
         note: body.note.unwrap_or_default(),

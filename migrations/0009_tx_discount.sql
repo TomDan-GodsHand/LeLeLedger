@@ -1,0 +1,1 @@
+ALTER TABLE transactions ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0;

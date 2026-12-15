@@ -4,7 +4,7 @@ use crate::models::{
     AccountDetailDto, AccountDto, AdminUserDto, ApiTokenDto, CategoryDto,
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
     CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
-    LedgerMemberDto, LlmConfigDto, MailFolderDto, MonthlySummaryDto, OutlookDeviceAuthDto,
+    LedgerMemberDto, LinkedRefundDto, LlmConfigDto, MailFolderDto, MonthlySummaryDto, OutlookDeviceAuthDto,
     ParseLogDto, ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, RefundCandidateDto,
     SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
     TransactionDto, UpdateAccountInput, UpdateCategoryInput, UpdateInboundSourceFoldersInput,
@@ -371,6 +371,20 @@ pub async fn list_refundable_expenses(
     )
     .await
     .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_linked_refunds(
+    ledger_id: i64,
+    orig_tx_id: i64,
+) -> Result<Vec<LinkedRefundDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_linked_refunds(pool, &user, ledger_id, orig_tx_id)
+        .await
+        .map_err(ServerFnError::new)
 }
 
 #[server]

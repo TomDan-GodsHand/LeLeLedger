@@ -228,6 +228,7 @@ mod tests {
             category_color: None,
             tx_type: "expense".to_string(),
             amount_cents: 10050,
+            discount_cents: 0,
             refunded_cents: 2000,
             currency: "CNY".to_string(),
             occurred_local: "2026-12-09 12:30".to_string(),

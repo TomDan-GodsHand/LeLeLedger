@@ -58,6 +58,15 @@ pub fn TransactionListView(
     let filtered: Vec<TransactionDto> = transactions
         .into_iter()
         .filter(|tx| {
+            // Confirmed refunds linked to an original expense are folded into that expense row
+            // instead of appearing as a separate income-like row in the main ledger list.
+            if tx.tx_type == "refund"
+                && tx.refund_of_transaction_id.is_some()
+                && tx.status == "confirmed"
+                && f_type != "refund"
+            {
+                return false;
+            }
             if !f_type.is_empty() && tx.tx_type != f_type {
                 return false;
             }
@@ -346,20 +355,12 @@ pub fn TransactionListView(
                                     let time_hhmm = tx.occurred_local.split(' ').nth(1).unwrap_or("");
                                     let is_refunded_expense =
                                         tx.tx_type == "expense" && tx.refunded_cents > 0;
+                                    let has_discount =
+                                        tx.tx_type == "expense" && tx.discount_cents > 0;
                                     let net_expense_cents = if is_refunded_expense {
                                         (tx.amount_cents - tx.refunded_cents).max(0)
                                     } else {
                                         tx.amount_cents
-                                    };
-                                    let display_amt_class = if is_refunded_expense && net_expense_cents == 0 {
-                                        "tx-amount amt-transfer"
-                                    } else {
-                                        amt_class
-                                    };
-                                    let display_prefix = if is_refunded_expense && net_expense_cents == 0 {
-                                        ""
-                                    } else {
-                                        prefix
                                     };
                                     rsx! {
                                         div {
@@ -374,15 +375,6 @@ pub fn TransactionListView(
                                                     "{primary_title}"
                                                     if tx.status == "pending" {
                                                         span { class: "badge badge-pending", "待核对" }
-                                                    }
-                                                    if is_refunded_expense {
-                                                        span { class: "badge badge-refund",
-                                                            if tx.refunded_cents >= tx.amount_cents {
-                                                                "已退款"
-                                                            } else {
-                                                                "已退款 ¥{format_cents(tx.refunded_cents)}"
-                                                            }
-                                                        }
                                                     }
                                                     if tx.tx_type == "refund" && tx.refund_of_transaction_id.is_some() {
                                                         span { class: "badge badge-refund", "已关联支出" }
@@ -399,25 +391,45 @@ pub fn TransactionListView(
                                                         " · {detail_text}"
                                                     }
                                                 }
-                                                if !tx.tags.is_empty() {
-                                                    div {
+                                                if !tx.tags.is_empty() || is_refunded_expense || has_discount {
+                                                    div { class: "tx-meta-row",
                                                         for tg in &tx.tags {
                                                             span { class: "tx-tag-chip", key: "{tg.id}", "#{tg.name}" }
+                                                        }
+                                                        if is_refunded_expense {
+                                                            span { class: "tx-refund-inline",
+                                                                if hide_amounts {
+                                                                    "退款 ****"
+                                                                } else {
+                                                                    "退款{format_cents(tx.refunded_cents)}"
+                                                                }
+                                                            }
+                                                        }
+                                                        if has_discount {
+                                                            span { class: "tx-discount-inline",
+                                                                if hide_amounts {
+                                                                    "优惠 ****"
+                                                                } else {
+                                                                    "优惠{format_cents(tx.discount_cents)}"
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                             div { class: "tx-right",
-                                                div { class: "{display_amt_class}",
-                                                    if hide_amounts {
-                                                        "****"
-                                                    } else {
-                                                        "{display_prefix}{format_cents(net_expense_cents)}"
+                                                div { class: "tx-amount-row",
+                                                    if is_refunded_expense && !hide_amounts {
+                                                        span { class: "tx-orig-inline",
+                                                            "{format_cents(tx.amount_cents)}"
+                                                        }
                                                     }
-                                                }
-                                                if is_refunded_expense && !hide_amounts {
-                                                    div { class: "tx-orig-amount",
-                                                        "原 -{format_cents(tx.amount_cents)}"
+                                                    span { class: "{amt_class}",
+                                                        if hide_amounts {
+                                                            "****"
+                                                        } else {
+                                                            "{prefix}{format_cents(net_expense_cents)}"
+                                                        }
                                                     }
                                                 }
                                                 div { class: "tx-account-sub", "{acc_desc}" }

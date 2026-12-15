@@ -3,7 +3,8 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::models::{
     format_cents, parse_method_label, parse_yuan_to_cents, AccountDto, CategoryDto,
-    CreateCategoryInput, RefundCandidateDto, SaveTransactionInput, TagDto, TransactionDto,
+    CreateCategoryInput, LinkedRefundDto, RefundCandidateDto, SaveTransactionInput, TagDto,
+    TransactionDto,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 
@@ -13,6 +14,7 @@ enum AttrModal {
     DateTime,
     Tags,
     Merchant,
+    Discount,
     RefundTarget,
     ConfirmDelete,
 }
@@ -107,10 +109,15 @@ pub fn TransactionEditorView(
         .map(|t| t.tags.iter().map(|tg| tg.id).collect())
         .unwrap_or_default();
     let init_refund_of_id = editing.as_ref().and_then(|t| t.refund_of_transaction_id);
+    let init_discount_cents = editing.as_ref().map(|t| t.discount_cents).unwrap_or(0);
 
     let mut current_id = use_signal(move || edit_id);
     let mut tx_type = use_signal(move || init_type);
     let mut amount_str = use_signal(move || init_amount);
+    let mut discount_cents = use_signal(move || init_discount_cents);
+    let mut discount_input = use_signal(String::new);
+    let mut discount_mode_orig = use_signal(|| false);
+    let mut discount_err = use_signal(|| Option::<String>::None);
     let mut account_id = use_signal(move || init_account);
     let mut to_account_id = use_signal(move || init_to_account);
     let mut category_id = use_signal(move || init_category);
@@ -322,6 +329,11 @@ pub fn TransactionEditorView(
             },
             tx_type: ttype.clone(),
             amount_cents: cents,
+            discount_cents: if ttype == "expense" {
+                discount_cents()
+            } else {
+                0
+            },
             occurred_local: occurred_local(),
             merchant: merchant(),
             note: note(),
@@ -344,6 +356,7 @@ pub fn TransactionEditorView(
                     if keep_for_next {
                         current_id.set(None);
                         amount_str.set(String::new());
+                        discount_cents.set(0);
                         merchant.set(String::new());
                         note.set(String::new());
                         refund_of_id.set(None);
@@ -649,6 +662,29 @@ pub fn TransactionEditorView(
                                 "{merchant}"
                             }
                         }
+                        if tx_type() == "expense" {
+                            button {
+                                r#type: "button",
+                                class: if discount_cents() > 0 { "attr-pill active" } else { "attr-pill" },
+                                onclick: move |_| {
+                                    show_keypad.set(false);
+                                    discount_mode_orig.set(false);
+                                    discount_err.set(None);
+                                    if discount_cents() > 0 {
+                                        discount_input.set(format_cents(discount_cents()));
+                                    } else {
+                                        discount_input.set(String::new());
+                                    }
+                                    active_modal.set(AttrModal::Discount);
+                                },
+                                Icon { name: "percent", size: 13 }
+                                if discount_cents() > 0 {
+                                    "优惠 {format_cents(discount_cents())}"
+                                } else {
+                                    "无优惠"
+                                }
+                            }
+                        }
                         if let Some(orig) = edit_for_refund.clone() {
                             if orig.tx_type == "expense" && current_id().is_some() {
                                 button {
@@ -882,6 +918,135 @@ pub fn TransactionEditorView(
                                                 },
                                                 "#{tg.name}"
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                AttrModal::Discount => {
+                    let actual_cents = parse_yuan_to_cents(&amount_str()).unwrap_or(0).max(0);
+                    let raw_in = discount_input();
+                    let parsed_in = if raw_in.trim().is_empty() {
+                        Ok(0i64)
+                    } else {
+                        parse_yuan_to_cents(&raw_in)
+                    };
+                    let mode_orig = discount_mode_orig();
+                    let (preview_disc, preview_orig, preview_warn) = match parsed_in {
+                        Ok(v) if v < 0 => (0, actual_cents, Some("金额不能为负数")),
+                        Ok(v) if mode_orig => {
+                            if raw_in.trim().is_empty() {
+                                (0, actual_cents, None)
+                            } else if v < actual_cents {
+                                (0, v, Some("原价不能小于实付金额"))
+                            } else {
+                                (v - actual_cents, v, None)
+                            }
+                        }
+                        Ok(v) => (v, actual_cents + v, None),
+                        Err(_) => (0, actual_cents, Some("请输入有效金额（最多两位小数）")),
+                    };
+                    rsx! {
+                        div { class: "sheet-backdrop", onclick: move |_| active_modal.set(AttrModal::None),
+                            div { class: "sheet-panel", onclick: move |ev| ev.stop_propagation(),
+                                div { class: "sheet-header",
+                                    h3 { class: "sheet-title", "优惠" }
+                                    button {
+                                        class: "icon-btn",
+                                        r#type: "button",
+                                        onclick: move |_| active_modal.set(AttrModal::None),
+                                        Icon { name: "x", size: 16 }
+                                    }
+                                }
+                                div { class: "form-group",
+                                    label { class: "form-label",
+                                        if mode_orig { "请输入原价金额" } else { "请输入优惠金额" }
+                                    }
+                                    input {
+                                        class: "input",
+                                        r#type: "text",
+                                        inputmode: "decimal",
+                                        placeholder: if mode_orig { "输入原价，自动计算优惠" } else { "输入优惠金额，留空或 0 表示无优惠" },
+                                        value: "{discount_input}",
+                                        oninput: move |e| {
+                                            discount_err.set(None);
+                                            discount_input.set(e.value());
+                                        },
+                                    }
+                                }
+                                div { style: "font-size:13px;color:var(--text-muted);margin-bottom:14px;font-variant-numeric:tabular-nums;",
+                                    if let Some(w) = preview_warn {
+                                        span { style: "color:var(--expense);", "{w}" }
+                                    } else {
+                                        "优惠 {format_cents(preview_disc)} = 原价 {format_cents(preview_orig)} - 实付 {format_cents(actual_cents)}"
+                                    }
+                                }
+                                if let Some(err) = discount_err() {
+                                    div { class: "alert-error", "{err}" }
+                                }
+                                div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;",
+                                    button {
+                                        r#type: "button",
+                                        class: "icon-btn",
+                                        style: "color:var(--primary);font-weight:600;padding:8px 14px;",
+                                        onclick: move |_| {
+                                            let next_orig = !discount_mode_orig();
+                                            discount_mode_orig.set(next_orig);
+                                            discount_err.set(None);
+                                            if let Ok(v) = parse_yuan_to_cents(&discount_input())
+                                                && v > 0
+                                            {
+                                                if next_orig {
+                                                    discount_input.set(format_cents(actual_cents + v));
+                                                } else if v >= actual_cents {
+                                                    let d = v - actual_cents;
+                                                    discount_input.set(if d > 0 { format_cents(d) } else { String::new() });
+                                                }
+                                            }
+                                        },
+                                        "切换"
+                                    }
+                                    div { style: "display:flex;gap:8px;",
+                                        button {
+                                            r#type: "button",
+                                            class: "btn btn-secondary",
+                                            style: "padding:9px 18px;",
+                                            onclick: move |_| active_modal.set(AttrModal::None),
+                                            "取消"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "btn btn-primary",
+                                            style: "padding:9px 20px;",
+                                            onclick: move |_| {
+                                                let s = discount_input();
+                                                if s.trim().is_empty() {
+                                                    discount_cents.set(0);
+                                                    active_modal.set(AttrModal::None);
+                                                    return;
+                                                }
+                                                match parse_yuan_to_cents(&s) {
+                                                    Ok(v) if v < 0 => {
+                                                        discount_err.set(Some("金额不能为负数".to_string()));
+                                                    }
+                                                    Ok(v) if discount_mode_orig() => {
+                                                        if v < actual_cents {
+                                                            discount_err.set(Some("原价不能小于实付金额".to_string()));
+                                                        } else {
+                                                            discount_cents.set(v - actual_cents);
+                                                            active_modal.set(AttrModal::None);
+                                                        }
+                                                    }
+                                                    Ok(v) => {
+                                                        discount_cents.set(v);
+                                                        active_modal.set(AttrModal::None);
+                                                    }
+                                                    Err(e) => discount_err.set(Some(e)),
+                                                }
+                                            },
+                                            "确定"
                                         }
                                     }
                                 }
@@ -1328,6 +1493,16 @@ pub fn RefundSheet(
     let mut note = use_signal(move || default_note);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut saving = use_signal(|| false);
+    let mut linked_refunds = use_signal(Vec::<LinkedRefundDto>::new);
+    let mut deleting_refund_id = use_signal(|| Option::<i64>::None);
+
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(list) = api::list_linked_refunds(ledger_id, orig_id).await {
+                linked_refunds.set(list);
+            }
+        });
+    });
 
     let on_submit = move |ev: FormEvent| {
         ev.prevent_default();
@@ -1355,6 +1530,7 @@ pub fn RefundSheet(
             category_id: orig_cat_id,
             tx_type: "refund".to_string(),
             amount_cents: cents,
+            discount_cents: 0,
             occurred_local: occurred_local(),
             merchant: orig_merchant.clone(),
             note: note(),
@@ -1421,6 +1597,60 @@ pub fn RefundSheet(
 
                 if let Some(err) = err_msg() {
                     div { class: "alert-error", "{err}" }
+                }
+
+                if !linked_refunds().is_empty() {
+                    div { style: "margin-bottom:14px;padding:10px 12px;border-radius:12px;background:var(--surface-muted);border:1px solid var(--border);",
+                        div { style: "font-size:12px;font-weight:600;color:var(--text-muted);margin-bottom:8px;",
+                            "已关联退款记录（{linked_refunds().len()} 笔）"
+                        }
+                        div { style: "display:flex;flex-direction:column;gap:8px;",
+                            for rf in linked_refunds() {
+                                {
+                                    let rf_id = rf.id;
+                                    let is_del = deleting_refund_id() == Some(rf_id);
+                                    let rf_acc = rf.account_name.as_deref().unwrap_or("未指定账户");
+                                    rsx! {
+                                        div {
+                                            key: "lrf-{rf_id}",
+                                            style: "display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;",
+                                            div { style: "min-width:0;flex:1;",
+                                                div { style: "font-weight:600;color:var(--income);",
+                                                    "退款 ¥{format_cents(rf.amount_cents)}"
+                                                    if rf.status == "pending" {
+                                                        span { class: "badge badge-pending", "待核对" }
+                                                    }
+                                                }
+                                                div { style: "font-size:11px;color:var(--text-muted);margin-top:2px;",
+                                                    "{rf.occurred_local} · {rf_acc}"
+                                                    if !rf.note.is_empty() {
+                                                        " · {rf.note}"
+                                                    }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "icon-btn",
+                                                style: "font-size:12px;color:var(--expense);flex-shrink:0;",
+                                                disabled: is_del,
+                                                onclick: move |_| {
+                                                    deleting_refund_id.set(Some(rf_id));
+                                                    spawn(async move {
+                                                        if api::delete_transaction(ledger_id, rf_id).await.is_ok() {
+                                                            on_saved.call(());
+                                                        } else {
+                                                            deleting_refund_id.set(None);
+                                                        }
+                                                    });
+                                                },
+                                                if is_del { "撤销中..." } else { "撤销" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 form { onsubmit: on_submit,

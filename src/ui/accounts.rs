@@ -1781,6 +1781,7 @@ pub fn QuickRepaymentSheet(
             category_id: None,
             tx_type: "transfer".to_string(),
             amount_cents,
+            discount_cents: 0,
             occurred_local: occurred_local(),
             merchant: card_merchant.clone(),
             note: note(),

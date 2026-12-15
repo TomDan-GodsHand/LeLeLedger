@@ -229,6 +229,8 @@ pub struct TransactionDto {
     pub category_color: Option<String>,
     pub tx_type: String,
     pub amount_cents: i64,
+    #[serde(default)]
+    pub discount_cents: i64,
     pub refunded_cents: i64,
     pub currency: String,
     /// Formatted in user local timezone: YYYY-MM-DD HH:MM
@@ -268,6 +270,16 @@ pub struct RefundCandidateDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinkedRefundDto {
+    pub id: i64,
+    pub occurred_local: String,
+    pub amount_cents: i64,
+    pub account_name: Option<String>,
+    pub note: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SaveTransactionInput {
     pub id: Option<i64>,
     pub ledger_id: i64,
@@ -276,6 +288,8 @@ pub struct SaveTransactionInput {
     pub category_id: Option<i64>,
     pub tx_type: String,
     pub amount_cents: i64,
+    #[serde(default)]
+    pub discount_cents: i64,
     /// User local datetime string: "YYYY-MM-DDTHH:MM" or "YYYY-MM-DD HH:MM"
     pub occurred_local: String,
     pub merchant: String,

@@ -303,6 +303,7 @@ fn tool_definitions() -> Value {
                     "ledger_id": { "type": "integer" },
                     "tx_type": { "type": "string", "enum": ["expense", "income", "transfer", "refund"] },
                     "amount_cents": { "type": "integer" },
+                    "discount_cents": { "type": "integer", "description": "Optional discount amount in cents for expense transactions" },
                     "account_id": { "type": "integer" },
                     "to_account_id": { "type": "integer" },
                     "category_id": { "type": "integer" },
@@ -326,6 +327,7 @@ fn tool_definitions() -> Value {
                     "tx_id": { "type": "integer" },
                     "tx_type": { "type": "string", "enum": ["expense", "income", "transfer", "refund"] },
                     "amount_cents": { "type": "integer" },
+                    "discount_cents": { "type": "integer", "description": "Optional discount amount in cents for expense transactions" },
                     "account_id": { "type": "integer" },
                     "to_account_id": { "type": "integer" },
                     "category_id": { "type": "integer" },
@@ -796,6 +798,10 @@ async fn handle_mcp(headers: HeaderMap, Json(req): Json<JsonRpcRequest>) -> Resp
                         category_id: args.get("category_id").and_then(Value::as_i64),
                         tx_type,
                         amount_cents,
+                        discount_cents: args
+                            .get("discount_cents")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
                         occurred_local: args
                             .get("occurred_local")
                             .and_then(Value::as_str)
@@ -847,6 +853,10 @@ async fn handle_mcp(headers: HeaderMap, Json(req): Json<JsonRpcRequest>) -> Resp
                             category_id: args.get("category_id").and_then(Value::as_i64),
                             tx_type,
                             amount_cents,
+                            discount_cents: args
+                                .get("discount_cents")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
                             occurred_local: args
                                 .get("occurred_local")
                                 .and_then(Value::as_str)
