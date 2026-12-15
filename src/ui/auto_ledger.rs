@@ -195,6 +195,15 @@ fn PendingListPanel(
                                             "疑似重复"
                                         }
                                     }
+                                    if tx.tx_type == "refund" {
+                                        if tx.refund_of_transaction_id.is_some() {
+                                            span { class: "badge badge-refund", "已关联原支出" }
+                                        } else {
+                                            span { class: "badge", style: "background:rgba(245,158,11,0.14);color:var(--pending);",
+                                                "未关联原支出"
+                                            }
+                                        }
+                                    }
                                     if let Some(ref method) = tx.parse_method {
                                         {
                                             let (m_label, m_style) = parse_method_badge_style(Some(method.as_str()));
@@ -255,7 +264,11 @@ fn PendingListPanel(
                                 class: "btn btn-secondary",
                                 style: "padding:9px 12px;font-size:13px;",
                                 onclick: move |_| on_edit_tx.call(tx_edit.clone()),
-                                "编辑"
+                                if tx.tx_type == "refund" && tx.refund_of_transaction_id.is_none() {
+                                    "关联支出"
+                                } else {
+                                    "编辑"
+                                }
                             }
                             button {
                                 class: "btn btn-danger",

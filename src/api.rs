@@ -5,10 +5,10 @@ use crate::models::{
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
     CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
     LedgerMemberDto, LlmConfigDto, MailFolderDto, MonthlySummaryDto, OutlookDeviceAuthDto,
-    ParseLogDto, ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, SaveLlmConfigInput,
-    SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto, TransactionDto,
-    UpdateAccountInput, UpdateCategoryInput, UpdateInboundSourceFoldersInput, UserInfo,
-    WebPushStatusDto,
+    ParseLogDto, ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, RefundCandidateDto,
+    SaveLlmConfigInput, SaveTransactionInput, StatsOverviewDto, SyncReportDto, TagDto,
+    TransactionDto, UpdateAccountInput, UpdateCategoryInput, UpdateInboundSourceFoldersInput,
+    UserInfo, WebPushStatusDto,
 };
 
 #[server]
@@ -348,6 +348,29 @@ pub async fn list_transactions(
     crate::server::ledger::list_transactions(pool, &user, ledger_id, year, month, status_filter)
         .await
         .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn list_refundable_expenses(
+    ledger_id: i64,
+    keyword: Option<String>,
+    current_linked_id: Option<i64>,
+    exclude_refund_id: Option<i64>,
+) -> Result<Vec<RefundCandidateDto>, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::ledger::list_refundable_expenses(
+        pool,
+        &user,
+        ledger_id,
+        keyword,
+        current_linked_id,
+        exclude_refund_id,
+    )
+    .await
+    .map_err(ServerFnError::new)
 }
 
 #[server]

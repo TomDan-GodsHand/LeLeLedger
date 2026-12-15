@@ -747,7 +747,11 @@ pub fn AccountDetailView(
                                                         "{title}"
                                                         if tx.refunded_cents > 0 {
                                                             span { class: "badge badge-refund",
-                                                                "已退 ¥{format_cents(tx.refunded_cents)}"
+                                                                if tx.refunded_cents >= tx.amount_cents {
+                                                                    "已退款"
+                                                                } else {
+                                                                    "已退款 ¥{format_cents(tx.refunded_cents)}"
+                                                                }
                                                             }
                                                         }
                                                     }

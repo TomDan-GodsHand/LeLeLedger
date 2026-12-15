@@ -117,11 +117,16 @@ pub fn TransactionListView(
     let filtered_net_expense: i64 = (filtered
         .iter()
         .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "expense")
-        .map(|t| t.amount_cents)
+        .map(|t| (t.amount_cents - t.refunded_cents).max(0))
         .sum::<i64>()
         - filtered
             .iter()
-            .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "refund")
+            .filter(|t| {
+                t.status == "confirmed"
+                    && t.include_in_stats
+                    && t.tx_type == "refund"
+                    && t.refund_of_transaction_id.is_none()
+            })
             .map(|t| t.amount_cents)
             .sum::<i64>())
     .max(0);
@@ -270,11 +275,16 @@ pub fn TransactionListView(
                 let day_expense: i64 = (items
                     .iter()
                     .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "expense")
-                    .map(|t| t.amount_cents)
+                    .map(|t| (t.amount_cents - t.refunded_cents).max(0))
                     .sum::<i64>()
                     - items
                         .iter()
-                        .filter(|t| t.status == "confirmed" && t.include_in_stats && t.tx_type == "refund")
+                        .filter(|t| {
+                            t.status == "confirmed"
+                                && t.include_in_stats
+                                && t.tx_type == "refund"
+                                && t.refund_of_transaction_id.is_none()
+                        })
                         .map(|t| t.amount_cents)
                         .sum::<i64>())
                     .max(0);
@@ -334,6 +344,23 @@ pub fn TransactionListView(
                                         _ => "未指定账户".to_string(),
                                     };
                                     let time_hhmm = tx.occurred_local.split(' ').nth(1).unwrap_or("");
+                                    let is_refunded_expense =
+                                        tx.tx_type == "expense" && tx.refunded_cents > 0;
+                                    let net_expense_cents = if is_refunded_expense {
+                                        (tx.amount_cents - tx.refunded_cents).max(0)
+                                    } else {
+                                        tx.amount_cents
+                                    };
+                                    let display_amt_class = if is_refunded_expense && net_expense_cents == 0 {
+                                        "tx-amount amt-transfer"
+                                    } else {
+                                        amt_class
+                                    };
+                                    let display_prefix = if is_refunded_expense && net_expense_cents == 0 {
+                                        ""
+                                    } else {
+                                        prefix
+                                    };
                                     rsx! {
                                         div {
                                             class: "tx-item",
@@ -348,10 +375,17 @@ pub fn TransactionListView(
                                                     if tx.status == "pending" {
                                                         span { class: "badge badge-pending", "待核对" }
                                                     }
-                                                    if tx.refunded_cents > 0 {
+                                                    if is_refunded_expense {
                                                         span { class: "badge badge-refund",
-                                                            "已退 ¥{format_cents(tx.refunded_cents)}"
+                                                            if tx.refunded_cents >= tx.amount_cents {
+                                                                "已退款"
+                                                            } else {
+                                                                "已退款 ¥{format_cents(tx.refunded_cents)}"
+                                                            }
                                                         }
+                                                    }
+                                                    if tx.tx_type == "refund" && tx.refund_of_transaction_id.is_some() {
+                                                        span { class: "badge badge-refund", "已关联支出" }
                                                     }
                                                     if !tx.include_in_stats {
                                                         span { class: "badge", style: "background:var(--surface-muted);color:var(--text-muted);",
@@ -374,11 +408,16 @@ pub fn TransactionListView(
                                                 }
                                             }
                                             div { class: "tx-right",
-                                                div { class: "{amt_class}",
+                                                div { class: "{display_amt_class}",
                                                     if hide_amounts {
                                                         "****"
                                                     } else {
-                                                        "{prefix}{format_cents(tx.amount_cents)}"
+                                                        "{display_prefix}{format_cents(net_expense_cents)}"
+                                                    }
+                                                }
+                                                if is_refunded_expense && !hide_amounts {
+                                                    div { class: "tx-orig-amount",
+                                                        "原 -{format_cents(tx.amount_cents)}"
                                                     }
                                                 }
                                                 div { class: "tx-account-sub", "{acc_desc}" }

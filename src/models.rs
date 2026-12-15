@@ -255,6 +255,19 @@ pub struct TransactionDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RefundCandidateDto {
+    pub id: i64,
+    pub occurred_local: String,
+    pub amount_cents: i64,
+    pub refunded_cents: i64,
+    pub category_id: Option<i64>,
+    pub category_name: Option<String>,
+    pub account_name: Option<String>,
+    pub merchant: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SaveTransactionInput {
     pub id: Option<i64>,
     pub ledger_id: i64,

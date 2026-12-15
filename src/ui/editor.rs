@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::models::{
     format_cents, parse_method_label, parse_yuan_to_cents, AccountDto, CategoryDto,
-    CreateCategoryInput, SaveTransactionInput, TagDto, TransactionDto,
+    CreateCategoryInput, RefundCandidateDto, SaveTransactionInput, TagDto, TransactionDto,
 };
 use crate::ui::icons::{normalize_icon_key, Icon, CATEGORY_ICON_OPTIONS};
 
@@ -13,6 +13,7 @@ enum AttrModal {
     DateTime,
     Tags,
     Merchant,
+    RefundTarget,
     ConfirmDelete,
 }
 
@@ -105,6 +106,7 @@ pub fn TransactionEditorView(
         .as_ref()
         .map(|t| t.tags.iter().map(|tg| tg.id).collect())
         .unwrap_or_default();
+    let init_refund_of_id = editing.as_ref().and_then(|t| t.refund_of_transaction_id);
 
     let mut current_id = use_signal(move || edit_id);
     let mut tx_type = use_signal(move || init_type);
@@ -117,6 +119,10 @@ pub fn TransactionEditorView(
     let mut note = use_signal(move || init_note);
     let mut include_in_stats = use_signal(move || init_include_stats);
     let mut selected_tag_ids = use_signal(move || init_tag_ids);
+    let mut refund_of_id = use_signal(move || init_refund_of_id);
+    let mut refund_candidates = use_signal(Vec::<RefundCandidateDto>::new);
+    let mut refund_candidates_loading = use_signal(|| false);
+    let mut refund_search = use_signal(String::new);
     let mut new_tag_input = use_signal(String::new);
 
     let mut show_keypad = use_signal(move || !is_edit);
@@ -132,6 +138,34 @@ pub fn TransactionEditorView(
     let mut new_cat_saving = use_signal(|| false);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut saving = use_signal(|| false);
+
+    use_effect(move || {
+        let is_refund = tx_type() == "refund";
+        let modal = active_modal();
+        let linked = refund_of_id();
+        let exclude_id = current_id();
+        let kw = refund_search();
+        if !is_refund {
+            return;
+        }
+        if modal != AttrModal::RefundTarget && linked.is_none() {
+            return;
+        }
+        refund_candidates_loading.set(true);
+        spawn(async move {
+            let kw_opt = if kw.trim().is_empty() {
+                None
+            } else {
+                Some(kw)
+            };
+            if let Ok(list) =
+                api::list_refundable_expenses(ledger_id, kw_opt, linked, exclude_id).await
+            {
+                refund_candidates.set(list);
+            }
+            refund_candidates_loading.set(false);
+        });
+    });
 
     let need_kind = if tx_type() == "income" {
         "income"
@@ -229,7 +263,28 @@ pub fn TransactionEditorView(
         .take(5)
         .collect::<String>();
 
-    let refund_of_id = editing.as_ref().and_then(|t| t.refund_of_transaction_id);
+    let linked_expense_summary = refund_of_id().map(|rid| {
+        if let Some(c) = refund_candidates().iter().find(|x| x.id == rid) {
+            let short_date = if c.occurred_local.len() >= 10 {
+                &c.occurred_local[5..10]
+            } else {
+                &c.occurred_local
+            };
+            let title = if !c.merchant.is_empty() {
+                c.merchant.clone()
+            } else if let Some(ref cat) = c.category_name {
+                cat.clone()
+            } else if !c.note.is_empty() {
+                c.note.clone()
+            } else {
+                format!("支出 #{}", c.id)
+            };
+            format!("{short_date} {title} ¥{}", format_cents(c.amount_cents))
+        } else {
+            format!("已关联支出 #{rid}")
+        }
+    });
+    let current_refund_cents = parse_yuan_to_cents(&amount_str()).ok();
     let first_income_cat_id = categories.iter().find(|c| c.kind == "income").map(|c| c.id);
     let first_expense_cat_id = categories.iter().find(|c| c.kind == "expense").map(|c| c.id);
 
@@ -265,14 +320,18 @@ pub fn TransactionEditorView(
             } else {
                 category_id()
             },
-            tx_type: ttype,
+            tx_type: ttype.clone(),
             amount_cents: cents,
             occurred_local: occurred_local(),
             merchant: merchant(),
             note: note(),
             include_in_stats: include_in_stats(),
             tag_ids: selected_tag_ids(),
-            refund_of_transaction_id: refund_of_id,
+            refund_of_transaction_id: if ttype == "refund" {
+                refund_of_id()
+            } else {
+                None
+            },
         };
 
         saving.set(true);
@@ -287,6 +346,7 @@ pub fn TransactionEditorView(
                         amount_str.set(String::new());
                         merchant.set(String::new());
                         note.set(String::new());
+                        refund_of_id.set(None);
                         occurred_local.set(reset_dt);
                         show_keypad.set(true);
                         on_saved.call(true);
@@ -322,12 +382,13 @@ pub fn TransactionEditorView(
                     }
                 }
 
-                // Type Tabs (Expense / Income / Transfer; Refund shown when editing a refund)
+                // Type Tabs (Expense / Income / Transfer / Refund)
                 div { class: "editor-type-tabs",
                     for (code, label) in [
                         ("expense", "支出"),
                         ("income", "收入"),
                         ("transfer", "转账/还款"),
+                        ("refund", "退款"),
                     ] {
                         button {
                             r#type: "button",
@@ -338,7 +399,7 @@ pub fn TransactionEditorView(
                                     if let Some(first_id) = first_income_cat_id {
                                         category_id.set(Some(first_id));
                                     }
-                                } else if code == "expense"
+                                } else if (code == "expense" || code == "refund")
                                     && let Some(first_id) = first_expense_cat_id
                                 {
                                     category_id.set(Some(first_id));
@@ -346,9 +407,6 @@ pub fn TransactionEditorView(
                             },
                             "{label}"
                         }
-                    }
-                    if tx_type() == "refund" {
-                        button { r#type: "button", class: "editor-type-tab active", "退款" }
                     }
                 }
 
@@ -505,6 +563,38 @@ pub fn TransactionEditorView(
                                 for acc in accounts.iter().filter(|a| !a.is_archived || to_account_id() == Some(a.id)) {
                                     option { value: "{acc.id}",
                                         if acc.is_archived { "{acc.select_label()}（已归档）" } else { "{acc.select_label()}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if tx_type() == "refund" {
+                        div { class: "editor-row",
+                            span { style: "color:var(--text-muted);flex-shrink:0;", "关联原支出" }
+                            div { style: "display:flex;align-items:center;gap:6px;min-width:0;justify-content:flex-end;flex:1;",
+                                button {
+                                    r#type: "button",
+                                    class: if refund_of_id().is_some() { "attr-pill success" } else { "attr-pill" },
+                                    style: "max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+                                    onclick: move |_| {
+                                        show_keypad.set(false);
+                                        active_modal.set(AttrModal::RefundTarget);
+                                    },
+                                    Icon { name: "rotate-ccw", size: 13 }
+                                    if let Some(ref summary) = linked_expense_summary {
+                                        "{summary}"
+                                    } else {
+                                        "点击选择原支出 ›"
+                                    }
+                                }
+                                if refund_of_id().is_some() {
+                                    button {
+                                        r#type: "button",
+                                        class: "icon-btn",
+                                        style: "font-size:12px;color:var(--text-muted);padding:4px 6px;flex-shrink:0;",
+                                        onclick: move |_| refund_of_id.set(None),
+                                        "清除"
                                     }
                                 }
                             }
@@ -791,6 +881,124 @@ pub fn TransactionEditorView(
                                                     selected_tag_ids.set(cur);
                                                 },
                                                 "#{tg.name}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                AttrModal::RefundTarget => rsx! {
+                    div { class: "sheet-backdrop", onclick: move |_| active_modal.set(AttrModal::None),
+                        div {
+                            class: "sheet-panel",
+                            style: "max-height:80vh;display:flex;flex-direction:column;",
+                            onclick: move |ev| ev.stop_propagation(),
+                            div { class: "sheet-header",
+                                h3 { class: "sheet-title", "选择关联的原支出" }
+                                button {
+                                    class: "icon-btn",
+                                    r#type: "button",
+                                    onclick: move |_| active_modal.set(AttrModal::None),
+                                    Icon { name: "x", size: 16 }
+                                }
+                            }
+                            div { style: "margin-bottom:10px;display:flex;gap:8px;align-items:center;",
+                                input {
+                                    class: "input",
+                                    style: "flex:1;",
+                                    placeholder: "搜索商家、分类、备注或金额...",
+                                    value: "{refund_search}",
+                                    oninput: move |e| refund_search.set(e.value()),
+                                }
+                                if refund_of_id().is_some() {
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn-secondary",
+                                        style: "flex-shrink:0;padding:8px 10px;font-size:12px;",
+                                        onclick: move |_| {
+                                            refund_of_id.set(None);
+                                            active_modal.set(AttrModal::None);
+                                        },
+                                        "取消关联"
+                                    }
+                                }
+                            }
+                            div { style: "overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;padding-bottom:6px;",
+                                if refund_candidates_loading() && refund_candidates().is_empty() {
+                                    div { style: "text-align:center;color:var(--text-muted);font-size:13px;padding:24px 0;",
+                                        "正在加载支出记录..."
+                                    }
+                                } else if refund_candidates().is_empty() {
+                                    div { style: "text-align:center;color:var(--text-muted);font-size:13px;padding:24px 0;",
+                                        "未找到可关联的支出记录"
+                                    }
+                                } else {
+                                    for cand in refund_candidates() {
+                                        {
+                                            let cid = cand.id;
+                                            let cand_cat_id = cand.category_id;
+                                            let is_selected = refund_of_id() == Some(cid);
+                                            let remaining_cents = (cand.amount_cents - cand.refunded_cents).max(0);
+                                            let is_amount_match = current_refund_cents
+                                                .map(|rc| rc > 0 && (rc == cand.amount_cents || rc == remaining_cents))
+                                                .unwrap_or(false);
+                                            let title = if !cand.merchant.is_empty() {
+                                                cand.merchant.clone()
+                                            } else if let Some(ref cat) = cand.category_name {
+                                                cat.clone()
+                                            } else {
+                                                "支出".to_string()
+                                            };
+                                            let sub_cat = cand.category_name.as_deref().unwrap_or("未分类");
+                                            let sub_acc = cand.account_name.as_deref().unwrap_or("未指定账户");
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    key: "rc-{cid}",
+                                                    style: if is_selected {
+                                                        "text-align:left;width:100%;padding:10px 12px;border-radius:12px;border:1.5px solid var(--primary);background:var(--primary-soft);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px;"
+                                                    } else {
+                                                        "text-align:left;width:100%;padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px;"
+                                                    },
+                                                    onclick: move |_| {
+                                                        refund_of_id.set(Some(cid));
+                                                        if category_id().is_none() && cand_cat_id.is_some() {
+                                                            category_id.set(cand_cat_id);
+                                                        }
+                                                        active_modal.set(AttrModal::None);
+                                                    },
+                                                    div { style: "min-width:0;flex:1;",
+                                                        div { style: "font-size:14px;font-weight:600;color:var(--text);display:flex;align-items:center;flex-wrap:wrap;gap:4px;",
+                                                            "{title}"
+                                                            if is_selected {
+                                                                span { class: "badge badge-refund", style: "margin-left:2px;", "当前已选" }
+                                                            }
+                                                            if is_amount_match {
+                                                                span { class: "badge", style: "margin-left:2px;background:var(--primary-soft);color:var(--primary);", "金额一致" }
+                                                            }
+                                                        }
+                                                        div { style: "font-size:12px;color:var(--text-muted);margin-top:3px;",
+                                                            "{cand.occurred_local} · {sub_cat} · {sub_acc}"
+                                                        }
+                                                        if !cand.note.is_empty() {
+                                                            div { style: "font-size:11px;color:var(--text-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;",
+                                                                "{cand.note}"
+                                                            }
+                                                        }
+                                                    }
+                                                    div { style: "text-align:right;flex-shrink:0;",
+                                                        div { class: "tx-amount amt-expense", style: "font-size:14px;",
+                                                            "-¥{format_cents(cand.amount_cents)}"
+                                                        }
+                                                        if cand.refunded_cents > 0 {
+                                                            div { style: "font-size:11px;color:var(--income);margin-top:2px;",
+                                                                "已退 ¥{format_cents(cand.refunded_cents)}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

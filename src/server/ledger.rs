@@ -4,11 +4,12 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use sqlx::{Row, SqlitePool};
 
 use crate::models::{
-    extract_last4_from_card_number, is_card_account_type, mask_card_number, normalize_card_number,
-    AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto, CreateAccountInput,
-    CreateCategoryInput, CreditCardStatusDto, LedgerDetailDto, LedgerInfo, LedgerMemberDto,
-    MonthlySummaryDto, MonthlyTrendPointDto, SaveTransactionInput, StatsOverviewDto,
-    StatsSliceDto, TagDto, TransactionDto, UpdateAccountInput, UpdateCategoryInput, UserInfo,
+    extract_last4_from_card_number, format_cents, is_card_account_type, mask_card_number,
+    normalize_card_number, AccountDetailDto, AccountDto, AccountTxEntryDto, CategoryDto,
+    CreateAccountInput, CreateCategoryInput, CreditCardStatusDto, LedgerDetailDto, LedgerInfo,
+    LedgerMemberDto, MonthlySummaryDto, MonthlyTrendPointDto, RefundCandidateDto,
+    SaveTransactionInput, StatsOverviewDto, StatsSliceDto, TagDto, TransactionDto,
+    UpdateAccountInput, UpdateCategoryInput, UserInfo,
 };
 use crate::server::auth::{
     create_ledger_with_defaults, local_str_to_utc_rfc3339, parse_user_tz,
@@ -1265,6 +1266,112 @@ pub async fn list_transactions(
         .collect())
 }
 
+pub async fn list_refundable_expenses(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    keyword: Option<String>,
+    current_linked_id: Option<i64>,
+    exclude_refund_id: Option<i64>,
+) -> Result<Vec<RefundCandidateDto>, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            t.id,
+            t.occurred_at,
+            t.amount_cents,
+            COALESCE((
+                SELECT SUM(r.amount_cents)
+                FROM transactions r
+                WHERE r.refund_of_transaction_id = t.id
+                  AND r.status = 'confirmed'
+                  AND (? IS NULL OR r.id != ?)
+            ), 0) AS refunded_cents,
+            t.category_id,
+            CASE WHEN cp.name IS NOT NULL THEN cp.name || '-' || c.name ELSE c.name END AS category_name,
+            COALESCE(NULLIF(TRIM(a.alias), ''), a.name) AS account_name,
+            t.merchant,
+            t.note
+        FROM transactions t
+        LEFT JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN categories cp ON cp.id = c.parent_id
+        WHERE t.ledger_id = ?
+          AND t.tx_type = 'expense'
+          AND (t.status = 'confirmed' OR t.id = ?)
+        ORDER BY CASE WHEN t.id = ? THEN 0 ELSE 1 END, t.occurred_at DESC, t.id DESC
+        LIMIT 300
+        "#,
+    )
+    .bind(exclude_refund_id)
+    .bind(exclude_refund_id)
+    .bind(ledger_id)
+    .bind(current_linked_id.unwrap_or(-1))
+    .bind(current_linked_id.unwrap_or(-1))
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("查询可关联支出失败: {}", e))?;
+
+    let kw = keyword
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+
+    let mut result = Vec::new();
+    for r in rows {
+        let id: i64 = r.get("id");
+        let occurred_at_utc: String = r.get("occurred_at");
+        let (occurred_local, _) = utc_rfc3339_to_local_parts(&occurred_at_utc, &user.timezone);
+        let amount_cents: i64 = r.get("amount_cents");
+        let refunded_cents: i64 = r.get("refunded_cents");
+        let category_id: Option<i64> = r.get("category_id");
+        let category_name: Option<String> = r.get("category_name");
+        let account_name: Option<String> = r.get("account_name");
+        let merchant: String = r.get("merchant");
+        let note: String = r.get("note");
+
+        if !kw.is_empty() && Some(id) != current_linked_id {
+            let amt_str = format_cents(amount_cents);
+            let matched = merchant.to_lowercase().contains(&kw)
+                || note.to_lowercase().contains(&kw)
+                || category_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&kw)
+                || account_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&kw)
+                || occurred_local.to_lowercase().contains(&kw)
+                || amt_str.contains(&kw);
+            if !matched {
+                continue;
+            }
+        }
+
+        result.push(RefundCandidateDto {
+            id,
+            occurred_local,
+            amount_cents,
+            refunded_cents,
+            category_id,
+            category_name,
+            account_name,
+            merchant,
+            note,
+        });
+        if result.len() >= 60 {
+            break;
+        }
+    }
+
+    Ok(result)
+}
+
 pub async fn get_monthly_summary(
     pool: &SqlitePool,
     user: &UserInfo,
@@ -1279,7 +1386,19 @@ pub async fn get_monthly_summary(
         r#"
         SELECT
             COALESCE(SUM(CASE WHEN tx_type = 'expense' AND status = 'confirmed' AND include_in_stats = 1 THEN amount_cents ELSE 0 END), 0) AS gross_expense_cents,
-            COALESCE(SUM(CASE WHEN tx_type = 'refund' AND status = 'confirmed' AND include_in_stats = 1 THEN amount_cents ELSE 0 END), 0) AS refunded_cents,
+            COALESCE(SUM(CASE WHEN tx_type = 'expense' AND status = 'confirmed' AND include_in_stats = 1 THEN
+                MIN(
+                    amount_cents,
+                    COALESCE((
+                        SELECT SUM(r.amount_cents)
+                        FROM transactions r
+                        WHERE r.refund_of_transaction_id = transactions.id
+                          AND r.status = 'confirmed'
+                          AND r.include_in_stats = 1
+                    ), 0)
+                )
+            ELSE 0 END), 0)
+            + COALESCE(SUM(CASE WHEN tx_type = 'refund' AND refund_of_transaction_id IS NULL AND status = 'confirmed' AND include_in_stats = 1 THEN amount_cents ELSE 0 END), 0) AS refunded_cents,
             COALESCE(SUM(CASE WHEN tx_type = 'income' AND status = 'confirmed' AND include_in_stats = 1 THEN amount_cents ELSE 0 END), 0) AS income_cents
         FROM transactions
         WHERE ledger_id = ? AND occurred_at >= ? AND occurred_at < ?
@@ -1344,6 +1463,29 @@ pub async fn save_transaction(
     let merchant = input.merchant.trim().to_string();
     let note = input.note.trim().to_string();
 
+    let refund_of_transaction_id = if input.tx_type == "refund" {
+        input.refund_of_transaction_id
+    } else {
+        None
+    };
+
+    if let Some(orig_id) = refund_of_transaction_id {
+        if input.id == Some(orig_id) {
+            return Err("退款不能关联到自身".to_string());
+        }
+        let orig_type: Option<String> = sqlx::query_scalar(
+            "SELECT tx_type FROM transactions WHERE id = ? AND ledger_id = ?",
+        )
+        .bind(orig_id)
+        .bind(input.ledger_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("校验关联原支出失败: {}", e))?;
+        if orig_type.as_deref() != Some("expense") {
+            return Err("所选关联原支出不存在或不是支出记录".to_string());
+        }
+    }
+
     let include_flag = if input.include_in_stats { 1 } else { 0 };
 
     let tx_id = if let Some(id) = input.id {
@@ -1365,7 +1507,7 @@ pub async fn save_transaction(
         .bind(&merchant)
         .bind(&note)
         .bind(include_flag)
-        .bind(input.refund_of_transaction_id)
+        .bind(refund_of_transaction_id)
         .bind(&now)
         .bind(id)
         .bind(input.ledger_id)
@@ -1395,7 +1537,7 @@ pub async fn save_transaction(
         .bind(&merchant)
         .bind(&note)
         .bind(include_flag)
-        .bind(input.refund_of_transaction_id)
+        .bind(refund_of_transaction_id)
         .bind(&now)
         .bind(&now)
         .execute(pool)
@@ -1665,7 +1807,13 @@ pub async fn get_stats_overview(
         (
             r#"
             SELECT COALESCE(tg.name, '无标签') AS label,
-                   SUM(t.amount_cents) AS total_cents,
+                   SUM(MAX(0, t.amount_cents - COALESCE((
+                       SELECT SUM(r.amount_cents)
+                       FROM transactions r
+                       WHERE r.refund_of_transaction_id = t.id
+                         AND r.status = 'confirmed'
+                         AND r.include_in_stats = 1
+                   ), 0))) AS total_cents,
                    COUNT(1) AS cnt
             FROM transactions t
             LEFT JOIN transaction_tags tt ON tt.transaction_id = t.id
@@ -1695,7 +1843,13 @@ pub async fn get_stats_overview(
             format!(
                 r#"
                 SELECT {group_expr} AS label,
-                       SUM(t.amount_cents) AS total_cents,
+                       SUM(MAX(0, t.amount_cents - COALESCE((
+                           SELECT SUM(r.amount_cents)
+                           FROM transactions r
+                           WHERE r.refund_of_transaction_id = t.id
+                             AND r.status = 'confirmed'
+                             AND r.include_in_stats = 1
+                       ), 0))) AS total_cents,
                        COUNT(1) AS cnt
                 FROM transactions t
                 LEFT JOIN categories c ON c.id = t.category_id
@@ -2342,5 +2496,196 @@ mod tests {
         assert!(st.is_reminder_due);
         assert_eq!(st.ytd_expense_tx_count, 2);
         assert!(st.is_annual_fee_waived);
+    }
+
+    #[tokio::test]
+    async fn test_manual_refund_linking_and_net_expense_stats() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("connect memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+
+        let now = Utc::now().to_rfc3339();
+        let user_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, display_name, timezone, is_admin, created_at, updated_at)
+             VALUES ('alice', 'hash', 'Alice', 'Asia/Shanghai', 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("insert user")
+        .last_insert_rowid();
+
+        let ledger_id = create_ledger_with_defaults(&pool, user_id, "默认账本", "CNY")
+            .await
+            .expect("create ledger");
+
+        let user = UserInfo {
+            id: user_id,
+            username: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+            is_admin: true,
+            ledgers: vec![],
+        };
+
+        let accounts = list_accounts(&pool, &user, ledger_id)
+            .await
+            .expect("list accounts");
+        let categories = list_categories(&pool, &user, ledger_id)
+            .await
+            .expect("list categories");
+        let acc_id = accounts[0].id;
+        let exp_cat_id = categories
+            .iter()
+            .find(|c| c.kind == "expense")
+            .expect("expense cat")
+            .id;
+
+        // 1. Create an expense of ¥100.00 in November 2026
+        let expense_id = save_transaction(
+            &pool,
+            &user,
+            SaveTransactionInput {
+                id: None,
+                ledger_id,
+                account_id: Some(acc_id),
+                to_account_id: None,
+                category_id: Some(exp_cat_id),
+                tx_type: "expense".to_string(),
+                amount_cents: 10000,
+                occurred_local: "2026-11-28T10:00".to_string(),
+                merchant: "淘宝商城".to_string(),
+                note: "冬季外套".to_string(),
+                include_in_stats: true,
+                tag_ids: vec![],
+                refund_of_transaction_id: None,
+            },
+        )
+        .await
+        .expect("create expense");
+
+        // 2. Create an initially unlinked refund of ¥30.00 in December 2026 (cross-month!)
+        let refund_id = save_transaction(
+            &pool,
+            &user,
+            SaveTransactionInput {
+                id: None,
+                ledger_id,
+                account_id: Some(acc_id),
+                to_account_id: None,
+                category_id: Some(exp_cat_id),
+                tx_type: "refund".to_string(),
+                amount_cents: 3000,
+                occurred_local: "2026-12-02T14:30".to_string(),
+                merchant: "淘宝退款".to_string(),
+                note: "差价退回".to_string(),
+                include_in_stats: true,
+                tag_ids: vec![],
+                refund_of_transaction_id: None,
+            },
+        )
+        .await
+        .expect("create unlinked refund");
+
+        // 3. Search refundable expenses by merchant and by amount
+        let cands = list_refundable_expenses(
+            &pool,
+            &user,
+            ledger_id,
+            Some("淘宝".to_string()),
+            None,
+            Some(refund_id),
+        )
+        .await
+        .expect("search candidates");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].id, expense_id);
+        assert_eq!(cands[0].amount_cents, 10000);
+        assert_eq!(cands[0].refunded_cents, 0);
+
+        // 4. Validation: cannot link refund to itself
+        let self_link_err = save_transaction(
+            &pool,
+            &user,
+            SaveTransactionInput {
+                id: Some(refund_id),
+                ledger_id,
+                account_id: Some(acc_id),
+                to_account_id: None,
+                category_id: Some(exp_cat_id),
+                tx_type: "refund".to_string(),
+                amount_cents: 3000,
+                occurred_local: "2026-12-02T14:30".to_string(),
+                merchant: "淘宝退款".to_string(),
+                note: "差价退回".to_string(),
+                include_in_stats: true,
+                tag_ids: vec![],
+                refund_of_transaction_id: Some(refund_id),
+            },
+        )
+        .await;
+        assert!(self_link_err.is_err());
+
+        // 5. Manually link the refund to the original expense
+        save_transaction(
+            &pool,
+            &user,
+            SaveTransactionInput {
+                id: Some(refund_id),
+                ledger_id,
+                account_id: Some(acc_id),
+                to_account_id: None,
+                category_id: Some(exp_cat_id),
+                tx_type: "refund".to_string(),
+                amount_cents: 3000,
+                occurred_local: "2026-12-02T14:30".to_string(),
+                merchant: "淘宝退款".to_string(),
+                note: "差价退回".to_string(),
+                include_in_stats: true,
+                tag_ids: vec![],
+                refund_of_transaction_id: Some(expense_id),
+            },
+        )
+        .await
+        .expect("link refund to expense");
+
+        // 6. Original expense now reports refunded_cents = 3000 (net = 7000)
+        let nov_txs = list_transactions(&pool, &user, ledger_id, Some(2026), Some(11), None)
+            .await
+            .expect("list nov txs");
+        assert_eq!(nov_txs.len(), 1);
+        assert_eq!(nov_txs[0].id, expense_id);
+        assert_eq!(nov_txs[0].amount_cents, 10000);
+        assert_eq!(nov_txs[0].refunded_cents, 3000);
+
+        // 7. November summary & stats deduct the linked December refund -> net 7000
+        let nov_summary = get_monthly_summary(&pool, &user, ledger_id, 2026, 11)
+            .await
+            .expect("nov summary");
+        assert_eq!(nov_summary.gross_expense_cents, 10000);
+        assert_eq!(nov_summary.refunded_cents, 3000);
+        assert_eq!(nov_summary.net_expense_cents, 7000);
+
+        let nov_stats = get_stats_overview(&pool, &user, ledger_id, 2026, 11, "category")
+            .await
+            .expect("nov stats");
+        assert_eq!(nov_stats.expense_total_cents, 7000);
+        assert_eq!(nov_stats.expense_slices.len(), 1);
+        assert_eq!(nov_stats.expense_slices[0].amount_cents, 7000);
+
+        // 8. December summary does not double-count the refund linked to November
+        let dec_summary = get_monthly_summary(&pool, &user, ledger_id, 2026, 12)
+            .await
+            .expect("dec summary");
+        assert_eq!(dec_summary.gross_expense_cents, 0);
+        assert_eq!(dec_summary.refunded_cents, 0);
+        assert_eq!(dec_summary.net_expense_cents, 0);
     }
 }

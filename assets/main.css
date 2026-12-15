@@ -415,6 +415,13 @@ html, body {
     margin-top: 2px;
 }
 
+.tx-orig-amount {
+    font-size: 11px;
+    color: var(--text-muted);
+    text-decoration: line-through;
+    margin-top: 1px;
+}
+
 .amt-expense { color: var(--expense); }
 .amt-income { color: var(--income); }
 .amt-transfer { color: var(--transfer); }
