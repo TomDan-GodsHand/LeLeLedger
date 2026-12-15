@@ -1,15 +1,19 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 
-use crate::models::{parse_yuan_to_cents, LlmConfigDto, SaveLlmConfigInput, UserInfo};
+use crate::models::{
+    parse_yuan_to_cents, GenerateRegexRuleInput, GeneratedRegexRuleDto, LlmConfigDto,
+    SaveLlmConfigInput, UserInfo,
+};
 use crate::server::auth::local_str_to_utc_rfc3339;
 use crate::server::crypto::{decrypt_string, encrypt_string};
 use crate::server::ledger::ensure_ledger_access;
-use crate::server::parser::ParsedBill;
+use crate::server::parser::{preview_parse_with_single_rule, DbRule, ParsedBill};
 
 pub async fn get_llm_config(
     pool: &SqlitePool,
@@ -379,6 +383,223 @@ pub async fn extract_bills_with_llm(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct LlmGeneratedRuleJson {
+    name: Option<String>,
+    sender_pattern: Option<String>,
+    subject_pattern: Option<String>,
+    body_pattern: Option<String>,
+    tx_type: Option<String>,
+    explanation: Option<String>,
+}
+
+fn clean_opt_pattern(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn parse_llm_generated_regex_rule(
+    content: &str,
+) -> Result<(String, Option<String>, Option<String>, String, String, String), String> {
+    let cleaned = strip_code_fences(content);
+    let parsed: LlmGeneratedRuleJson =
+        serde_json::from_str(cleaned).map_err(|e| format!("LLM 返回非有效 JSON: {e}"))?;
+
+    let body_pattern = parsed
+        .body_pattern
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "LLM 未生成有效的正文正则 (body_pattern)".to_string())?;
+
+    Regex::new(&body_pattern)
+        .map_err(|e| format!("LLM 生成的正文正则无法在 Rust 中编译: {e}"))?;
+
+    let sender_pattern = clean_opt_pattern(parsed.sender_pattern);
+    if let Some(ref sp) = sender_pattern {
+        Regex::new(sp).map_err(|e| format!("LLM 生成的发件人正则无效: {e}"))?;
+    }
+
+    let subject_pattern = clean_opt_pattern(parsed.subject_pattern);
+    if let Some(ref subp) = subject_pattern {
+        Regex::new(subp).map_err(|e| format!("LLM 生成的标题正则无效: {e}"))?;
+    }
+
+    let tx_type = match parsed.tx_type.as_deref().unwrap_or("expense").trim() {
+        "expense" | "income" | "transfer" | "refund" => {
+            parsed.tx_type.unwrap_or_else(|| "expense".to_string()).trim().to_string()
+        }
+        _ => "expense".to_string(),
+    };
+
+    let name = parsed
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "AI 生成规则".to_string());
+
+    let explanation = parsed
+        .explanation
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    Ok((
+        name,
+        sender_pattern,
+        subject_pattern,
+        body_pattern,
+        tx_type,
+        explanation,
+    ))
+}
+
+pub async fn generate_regex_rule_with_llm(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    input: GenerateRegexRuleInput,
+) -> Result<GeneratedRegexRuleDto, String> {
+    ensure_ledger_access(pool, user.id, input.ledger_id, true).await?;
+
+    if input.body.trim().is_empty() && input.subject.trim().is_empty() {
+        return Err("请先粘贴示例短信或邮件正文".to_string());
+    }
+
+    let row = sqlx::query(
+        "SELECT base_url, model, api_key_encrypted FROM llm_configs WHERE ledger_id = ?",
+    )
+    .bind(input.ledger_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("读取 LLM 配置失败: {e}"))?;
+
+    let Some(row) = row else {
+        return Err("尚未配置 AI 接口，请先在「AI 兜底解析」卡片中填写并保存 Base URL、模型和 API Key".to_string());
+    };
+
+    let base_url: String = row.get("base_url");
+    let model: String = row.get("model");
+    if base_url.trim().is_empty() || model.trim().is_empty() {
+        return Err("AI 接口配置不完整，请先填写并保存 Base URL 和模型名称".to_string());
+    }
+    let api_key_enc: String = row.get("api_key_encrypted");
+    let api_key = if api_key_enc.trim().is_empty() {
+        String::new()
+    } else {
+        decrypt_string(&api_key_enc)?
+    };
+
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let system_prompt = r#"你是个人记账应用 LeLeLedger 的正则表达式专家。用户会给你一条示例银行短信、微信/支付宝通知或账单邮件，请你生成一条通用、可复用的 Rust `regex` 规则，严格只输出一个 JSON 对象，不要包含任何多余文字：
+{
+  "name": "简短规则名称，例如：农行转支通知",
+  "sender_pattern": null,
+  "subject_pattern": null,
+  "body_pattern": "Rust 正则表达式（必填）",
+  "tx_type": "expense" | "income" | "transfer" | "refund",
+  "explanation": "1~2句中文说明该正则会匹配哪些特征与字段"
+}
+硬性约束：
+1. 必须严格兼容 Rust `regex` crate 语法：严禁使用前后瞻 `(?=...)` `(?!...)` `(?<=...)` `(?<!...)` 或反向引用 `\1`。
+2. LeLeLedger 支持在 `body_pattern` 中使用命名捕获组提取字段（均可选，按示例实际出现的字段添加）：
+   - `(?P<last4>\d{4})`：4位卡号/账户尾号
+   - `(?P<time>...)`：交易时间（如 `\d{1,2}月\d{1,2}日\s*\d{1,2}:\d{2}` 或 `\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}`）
+   - `(?P<merchant>.+?)`：商户名或交易对手
+   - `(?P<amount>[-+]?[0-9,]+(?:\.[0-9]{1,2})?)`：交易金额（不要把“余额”当作交易金额！）
+3. 必须泛化可变内容（卡号、日期、商户、金额），保留固定模板特征（银行名、动作词如“转支/消费/入账”），使其能匹配同类型其他短信/邮件，并且一定能匹配用户给出的这条示例。
+4. 若仅靠正文就能唯一识别，请将 `sender_pattern` 和 `subject_pattern` 设为 `null`。
+5. 注意 JSON 字符串中的反斜杠需要双写（例如 `\\d{4}`）。"#;
+
+    let cleaned_body = crate::server::parser::clean_email_body(&input.body);
+    let hint_line = input
+        .hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!("\n用户补充说明: {h}"))
+        .unwrap_or_default();
+    let user_content = format!(
+        "发件人: {}\n标题: {}\n正文:\n{}{}",
+        input.sender.trim(),
+        input.subject.trim(),
+        cleaned_body.chars().take(3000).collect::<String>(),
+        hint_line
+    );
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_content }
+        ]
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    let mut req = client.post(&endpoint).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(&api_key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("调用 LLM API 失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "LLM API 返回错误 ({st}): {}",
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+
+    let body_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 LLM 响应 JSON 失败: {e}"))?;
+
+    let content = body_json
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "LLM 响应缺少 choices[0].message.content".to_string())?;
+
+    let (name, sender_pattern, subject_pattern, body_pattern, tx_type, explanation) =
+        parse_llm_generated_regex_rule(content)?;
+
+    let preview = preview_parse_with_single_rule(
+        pool,
+        user,
+        input.ledger_id,
+        &input.sender,
+        &input.subject,
+        &input.body,
+        DbRule {
+            name: name.clone(),
+            sender_pattern: sender_pattern.clone(),
+            subject_pattern: subject_pattern.clone(),
+            body_pattern: Some(body_pattern.clone()),
+            tx_type: tx_type.clone(),
+            account_id: None,
+            category_id: None,
+            auto_confirm: false,
+        },
+    )
+    .await?;
+
+    Ok(GeneratedRegexRuleDto {
+        name,
+        sender_pattern,
+        subject_pattern,
+        body_pattern,
+        tx_type,
+        explanation,
+        preview,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +633,26 @@ mod tests {
         let raw = r#"{"is_bill": false}"#;
         let res = parse_llm_json_payload(raw, "deepseek-chat", Utc::now(), "Asia/Shanghai").unwrap();
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn test_parse_llm_generated_regex_rule() {
+        let raw = r#"```json
+{
+  "name": "农行转支通知",
+  "sender_pattern": null,
+  "subject_pattern": null,
+  "body_pattern": "【中国农业银行】.*?尾号(?P<last4>\\d{4})账户(?P<time>\\d{1,2}月\\d{1,2}日\\d{1,2}:\\d{2})向(?P<merchant>.+?)完成转支交易人民币(?P<amount>[-+]?[0-9,]+(?:\\.[0-9]{1,2})?)",
+  "tx_type": "expense",
+  "explanation": "提取农行尾号、时间、交易对手和转支金额"
+}
+```"#;
+        let (name, sp, subp, bp, tx_type, exp) = parse_llm_generated_regex_rule(raw).unwrap();
+        assert_eq!(name, "农行转支通知");
+        assert!(sp.is_none());
+        assert!(subp.is_none());
+        assert_eq!(tx_type, "expense");
+        assert!(!exp.is_empty());
+        assert!(bp.contains("(?P<amount>"));
     }
 }

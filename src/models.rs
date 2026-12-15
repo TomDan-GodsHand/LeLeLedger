@@ -557,6 +557,8 @@ pub struct ParseLogTxBriefDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ParseLogDto {
     pub id: i64,
+    #[serde(default)]
+    pub source_kind: String,
     pub source_name: String,
     pub sender: String,
     pub subject: String,
@@ -570,6 +572,27 @@ pub struct ParseLogDto {
     pub parse_error: Option<String>,
     pub parsed_tx_count: i64,
     pub transactions: Vec<ParseLogTxBriefDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenerateRegexRuleInput {
+    pub ledger_id: i64,
+    pub sender: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeneratedRegexRuleDto {
+    pub name: String,
+    pub sender_pattern: Option<String>,
+    pub subject_pattern: Option<String>,
+    pub body_pattern: String,
+    pub tx_type: String,
+    pub explanation: String,
+    pub preview: ParsedPreviewDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

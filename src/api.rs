@@ -3,7 +3,8 @@ use dioxus::prelude::*;
 use crate::models::{
     AccountDetailDto, AccountDto, AdminUserDto, ApiTokenDto, CategoryDto,
     CompleteOutlookSourceInput, CreateAccountInput, CreateCategoryInput, CreateImapSourceInput,
-    CreateParseRuleInput, CreatedApiTokenDto, InboundSourceDto, LedgerDetailDto, LedgerInfo,
+    CreateParseRuleInput, CreatedApiTokenDto, GenerateRegexRuleInput, GeneratedRegexRuleDto,
+    InboundSourceDto, LedgerDetailDto, LedgerInfo,
     LedgerMemberDto, LedgerSyncSnapshotDto, LinkedRefundDto, LlmConfigDto, MailFolderDto,
     MonthlySummaryDto, OutlookDeviceAuthDto, ParseLogDto, ParseRuleDto, ParsedPreviewDto,
     PreviewImapFoldersInput, RefundCandidateDto, RestoreSnapshotResultDto, SaveLlmConfigInput,
@@ -689,13 +690,35 @@ pub async fn list_parse_logs(
     ledger_id: i64,
     status_filter: Option<String>,
     method_filter: Option<String>,
+    source_kind_filter: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<ParseLogDto>, ServerFnError> {
     let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
     let user = crate::server::auth::require_user(pool)
         .await
         .map_err(ServerFnError::new)?;
-    crate::server::parser::list_parse_logs(pool, &user, ledger_id, status_filter, method_filter, limit)
+    crate::server::parser::list_parse_logs(
+        pool,
+        &user,
+        ledger_id,
+        status_filter,
+        method_filter,
+        source_kind_filter,
+        limit,
+    )
+    .await
+    .map_err(ServerFnError::new)
+}
+
+#[server]
+pub async fn generate_regex_rule(
+    input: GenerateRegexRuleInput,
+) -> Result<GeneratedRegexRuleDto, ServerFnError> {
+    let pool = crate::server::db::get_db().map_err(ServerFnError::new)?;
+    let user = crate::server::auth::require_user(pool)
+        .await
+        .map_err(ServerFnError::new)?;
+    crate::server::llm::generate_regex_rule_with_llm(pool, &user, input)
         .await
         .map_err(ServerFnError::new)
 }
@@ -735,7 +758,7 @@ pub async fn ingest_test_message(
         subject,
         body_text: body,
         received_at_utc: chrono::Utc::now(),
-        source_kind: "email".to_string(),
+        source_kind: "test".to_string(),
     };
     match crate::server::parser::ingest_inbound_message(pool, &user, msg)
         .await

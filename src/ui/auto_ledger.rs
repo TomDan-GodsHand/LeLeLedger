@@ -4,9 +4,9 @@ use crate::api;
 use crate::models::{
     format_cents, parse_method_label, parse_status_label, tx_type_label, AccountDto, CategoryDto,
     CompleteOutlookSourceInput, CreateImapSourceInput, CreateParseRuleInput, CreatedApiTokenDto,
-    InboundSourceDto, LlmConfigDto, MailFolderDto, OutlookDeviceAuthDto, ParseLogDto,
-    ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput, SaveLlmConfigInput, TransactionDto,
-    UpdateInboundSourceFoldersInput,
+    GenerateRegexRuleInput, GeneratedRegexRuleDto, InboundSourceDto, LlmConfigDto, MailFolderDto,
+    OutlookDeviceAuthDto, ParseLogDto, ParseRuleDto, ParsedPreviewDto, PreviewImapFoldersInput,
+    SaveLlmConfigInput, TransactionDto, UpdateInboundSourceFoldersInput,
 };
 use crate::ui::icons::Icon;
 
@@ -53,6 +53,15 @@ fn parse_status_badge_style(status: &str) -> &'static str {
     }
 }
 
+fn source_kind_badge_style(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "email" => ("邮件", "background:rgba(37,99,235,0.12);color:var(--primary);"),
+        "webhook" => ("Webhook", "background:rgba(16,185,129,0.14);color:var(--income);"),
+        "test" => ("沙盒", "background:rgba(245,158,11,0.14);color:var(--pending);"),
+        _ => ("其他", "background:var(--surface-muted);color:var(--text-muted);"),
+    }
+}
+
 #[component]
 pub fn AutoLedgerView(
     ledger_id: i64,
@@ -66,6 +75,12 @@ pub fn AutoLedgerView(
     let mut sources = use_signal(Vec::<InboundSourceDto>::new);
     let mut rules = use_signal(Vec::<ParseRuleDto>::new);
     let mut local_nonce = use_signal(|| 0u64);
+    let mut rule_sample_prefill = use_signal(|| Option::<(String, String, String)>::None);
+
+    let on_use_sample = move |(sender, subject, body): (String, String, String)| {
+        rule_sample_prefill.set(Some((sender, subject, body)));
+        sub_tab.set(AutoTab::Rules);
+    };
 
     use_effect(move || {
         let _n = local_nonce();
@@ -123,20 +138,30 @@ pub fn AutoLedgerView(
                 ParseLogsPanel {
                     ledger_id,
                     refresh_nonce: local_nonce(),
+                    fixed_source_kind: None,
+                    title: None,
+                    empty_hint: None,
+                    on_use_sample: Some(EventHandler::new(on_use_sample)),
                 }
             },
             AutoTab::Imap => rsx! {
                 ImapSourcesPanel {
                     ledger_id,
                     sources: sources(),
+                    refresh_nonce: local_nonce(),
                     on_updated: move |_| {
                         local_nonce.set(local_nonce() + 1);
                         on_changed.call(());
                     },
+                    on_use_sample: Some(EventHandler::new(on_use_sample)),
                 }
             },
             AutoTab::Webhook => rsx! {
-                WebhookSetupPanel { ledger_id }
+                WebhookSetupPanel {
+                    ledger_id,
+                    refresh_nonce: local_nonce(),
+                    on_use_sample: Some(EventHandler::new(on_use_sample)),
+                }
             },
             AutoTab::Rules => rsx! {
                 RulesAndTestPanel {
@@ -144,6 +169,7 @@ pub fn AutoLedgerView(
                     rules: rules(),
                     accounts,
                     categories,
+                    prefill_sample: rule_sample_prefill,
                     on_updated: move |_| {
                         local_nonce.set(local_nonce() + 1);
                         on_changed.call(());
@@ -291,26 +317,39 @@ fn PendingListPanel(
 }
 
 #[component]
-fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
+fn ParseLogsPanel(
+    ledger_id: i64,
+    refresh_nonce: u64,
+    #[props(default)] fixed_source_kind: Option<String>,
+    #[props(default)] title: Option<String>,
+    #[props(default)] empty_hint: Option<String>,
+    #[props(default)] on_use_sample: Option<EventHandler<(String, String, String)>>,
+) -> Element {
     let mut logs = use_signal(Vec::<ParseLogDto>::new);
     let mut loading = use_signal(|| true);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut status_filter = use_signal(String::new);
     let mut method_filter = use_signal(String::new);
+    let mut kind_filter = use_signal(String::new);
     let mut manual_nonce = use_signal(|| 0u64);
     let mut expanded_id = use_signal(|| Option::<i64>::None);
 
+    let fixed_kind_for_effect = fixed_source_kind.clone();
     use_effect(move || {
         let _r = refresh_nonce;
         let _m = manual_nonce();
         let st = status_filter();
         let md = method_filter();
+        let kd = fixed_kind_for_effect
+            .clone()
+            .unwrap_or_else(|| kind_filter());
         loading.set(true);
         err_msg.set(None);
         spawn(async move {
             let st_opt = if st.is_empty() { None } else { Some(st) };
             let md_opt = if md.is_empty() { None } else { Some(md) };
-            match api::list_parse_logs(ledger_id, st_opt, md_opt, Some(100)).await {
+            let kd_opt = if kd.is_empty() { None } else { Some(kd) };
+            match api::list_parse_logs(ledger_id, st_opt, md_opt, kd_opt, Some(100)).await {
                 Ok(list) => logs.set(list),
                 Err(e) => err_msg.set(Some(e.to_string())),
             }
@@ -329,17 +368,38 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
         .filter(|l| l.parse_method.as_deref() == Some("llm"))
         .count();
     let failed_cnt = all_logs.iter().filter(|l| l.parse_status == "failed").count();
+    let panel_title = title.unwrap_or_else(|| "入站消息解析记录".to_string());
+    let panel_empty_hint = empty_hint.unwrap_or_else(|| {
+        "同步邮箱、推送 Webhook 或在「规则与测试」导入消息后，每条解析过程都会记录在这里".to_string()
+    });
 
     rsx! {
         div { class: "card", style: "padding:12px 14px;",
             div { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;",
-                div { style: "font-size:13px;font-weight:700;", "入站消息解析记录" }
+                div { style: "font-size:13px;font-weight:700;", "{panel_title}" }
                 button {
                     r#type: "button",
                     class: "icon-btn",
                     style: "font-size:12px;padding:4px 10px;",
                     onclick: move |_| manual_nonce.set(manual_nonce() + 1),
                     if loading() { "刷新中..." } else { "刷新" }
+                }
+            }
+            if fixed_source_kind.is_none() {
+                div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;",
+                    for (code, label) in [
+                        ("", "全部来源"),
+                        ("email", "邮件"),
+                        ("webhook", "Webhook"),
+                        ("test", "沙盒测试"),
+                    ] {
+                        button {
+                            r#type: "button",
+                            class: if kind_filter() == code { "attr-pill active" } else { "attr-pill" },
+                            onclick: move |_| kind_filter.set(code.to_string()),
+                            "{label}"
+                        }
+                    }
                 }
             }
             div { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;",
@@ -384,8 +444,8 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
 
         if !loading() && all_logs.is_empty() {
             div { class: "card empty-state",
-                div { "暂无符合条件的解析记录" }
-                div { style: "font-size:12px;margin-top:4px;", "同步邮箱、推送 Webhook 或在「规则与测试」导入消息后，每条解析过程都会记录在这里" }
+                div { "暂无符合条件的历史记录" }
+                div { style: "font-size:12px;margin-top:4px;", "{panel_empty_hint}" }
             }
         }
 
@@ -394,12 +454,20 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
                 let lid = log.id;
                 let is_expanded = expanded_id() == Some(lid);
                 let (method_label, method_style) = parse_method_badge_style(log.parse_method.as_deref());
+                let (kind_label, kind_style) = source_kind_badge_style(&log.source_kind);
                 let status_style = parse_status_badge_style(&log.parse_status);
                 let title_text = if log.subject.trim().is_empty() {
-                    "(无标题)".to_string()
+                    if !log.body_preview.trim().is_empty() {
+                        log.body_preview.chars().take(48).collect::<String>()
+                    } else {
+                        "(无标题)".to_string()
+                    }
                 } else {
                     log.subject.clone()
                 };
+                let sample_sender = log.sender.clone();
+                let sample_subject = log.subject.clone();
+                let sample_body = log.body_text.clone();
                 rsx! {
                     div { class: "card", key: "log-{lid}",
                         div { style: "display:flex;justify-content:space-between;align-items:flex-start;gap:8px;",
@@ -408,6 +476,9 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
                                     "{title_text}"
                                 }
                                 div { style: "display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;",
+                                    span { class: "badge", style: "margin-left:0;{kind_style}",
+                                        "{kind_label}"
+                                    }
                                     span { class: "badge", style: "margin-left:0;{status_style}",
                                         "{parse_status_label(&log.parse_status)}"
                                     }
@@ -476,7 +547,7 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
                         }
 
                         if !log.body_text.trim().is_empty() {
-                            div { style: "margin-top:8px;",
+                            div { style: "margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;",
                                 button {
                                     r#type: "button",
                                     class: "icon-btn",
@@ -490,11 +561,26 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
                                     },
                                     if is_expanded { "收起原文" } else { "查看原文" }
                                 }
-                                if is_expanded {
-                                    pre {
-                                        style: "margin:8px 0 0;padding:10px;border-radius:8px;background:var(--surface-muted);font-size:11px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:var(--text-muted);",
-                                        "{log.body_text}"
+                                if let Some(handler) = on_use_sample {
+                                    button {
+                                        r#type: "button",
+                                        class: "icon-btn",
+                                        style: "font-size:11px;padding:3px 9px;color:var(--primary);",
+                                        onclick: move |_| {
+                                            handler.call((
+                                                sample_sender.clone(),
+                                                sample_subject.clone(),
+                                                sample_body.clone(),
+                                            ));
+                                        },
+                                        "用此样本生成正则"
                                     }
+                                }
+                            }
+                            if is_expanded {
+                                pre {
+                                    style: "margin:8px 0 0;padding:10px;border-radius:8px;background:var(--surface-muted);font-size:11px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:var(--text-muted);",
+                                    "{log.body_text}"
                                 }
                             }
                         }
@@ -509,7 +595,9 @@ fn ParseLogsPanel(ledger_id: i64, refresh_nonce: u64) -> Element {
 fn ImapSourcesPanel(
     ledger_id: i64,
     sources: Vec<InboundSourceDto>,
+    refresh_nonce: u64,
     on_updated: EventHandler<()>,
+    #[props(default)] on_use_sample: Option<EventHandler<(String, String, String)>>,
 ) -> Element {
     let mut add_mode = use_signal(|| "imap");
     let mut name = use_signal(String::new);
@@ -1120,6 +1208,15 @@ fn ImapSourcesPanel(
                 }
             }
         }
+
+        ParseLogsPanel {
+            ledger_id,
+            refresh_nonce,
+            fixed_source_kind: Some("email".to_string()),
+            title: Some("邮件历史记录".to_string()),
+            empty_hint: Some("同步邮箱后，拉取到的所有邮件及解析状态都会展示在这里".to_string()),
+            on_use_sample,
+        }
     }
 }
 
@@ -1129,17 +1226,37 @@ fn RulesAndTestPanel(
     rules: Vec<ParseRuleDto>,
     accounts: Vec<AccountDto>,
     categories: Vec<CategoryDto>,
+    mut prefill_sample: Signal<Option<(String, String, String)>>,
     on_updated: EventHandler<()>,
 ) -> Element {
     // Sandbox test state
-    let test_sender = use_signal(|| "sms@forwarder.local".to_string());
+    let mut test_sender = use_signal(|| "sms@forwarder.local".to_string());
     let mut test_subject = use_signal(|| "招商银行动账通知".to_string());
     let mut test_body = use_signal(|| {
         "【招商银行】您账户0982于02月26日20:59在财付通-微信支付-手机充值-中国电信快捷支付50.00元，余额1251.99"
             .to_string()
     });
+    let mut test_hint = use_signal(String::new);
     let mut preview = use_signal(|| Option::<ParsedPreviewDto>::None);
     let mut test_msg = use_signal(|| Option::<String>::None);
+    let mut ai_gen_busy = use_signal(|| false);
+    let mut ai_gen_err = use_signal(|| Option::<String>::None);
+    let mut ai_gen_result = use_signal(|| Option::<GeneratedRegexRuleDto>::None);
+
+    // Apply prefilled sample from Webhook/Email history if provided
+    use_effect(move || {
+        if let Some((s, sub, b)) = prefill_sample.take() {
+            test_sender.set(s);
+            test_subject.set(sub);
+            test_body.set(b);
+            preview.set(None);
+            ai_gen_result.set(None);
+            ai_gen_err.set(None);
+            test_msg.set(Some(
+                "已载入历史消息样本，可直接点击「AI 生成正则」或「预览解析结果」".to_string(),
+            ));
+        }
+    });
 
     // LLM fallback config state
     let mut llm_enabled = use_signal(|| false);
@@ -1194,6 +1311,8 @@ fn RulesAndTestPanel(
 
     // Create rule state
     let mut rule_name = use_signal(String::new);
+    let mut sender_pattern = use_signal(String::new);
+    let mut subject_pattern = use_signal(String::new);
     let mut body_pattern = use_signal(String::new);
     let mut rule_tx_type = use_signal(|| "expense".to_string());
     let mut rule_acc_id = use_signal(|| Option::<i64>::None);
@@ -1204,12 +1323,14 @@ fn RulesAndTestPanel(
     let on_add_rule = move |ev: FormEvent| {
         ev.prevent_default();
         err_msg.set(None);
+        let sp = sender_pattern().trim().to_string();
+        let subp = subject_pattern().trim().to_string();
         let input = CreateParseRuleInput {
             ledger_id,
             name: rule_name(),
             priority: 50,
-            sender_pattern: None,
-            subject_pattern: None,
+            sender_pattern: if sp.is_empty() { None } else { Some(sp) },
+            subject_pattern: if subp.is_empty() { None } else { Some(subp) },
             body_pattern: Some(body_pattern()),
             tx_type: rule_tx_type(),
             account_id: rule_acc_id(),
@@ -1220,7 +1341,10 @@ fn RulesAndTestPanel(
             match api::create_parse_rule(input).await {
                 Ok(_) => {
                     rule_name.set(String::new());
+                    sender_pattern.set(String::new());
+                    subject_pattern.set(String::new());
                     body_pattern.set(String::new());
+                    ai_gen_result.set(None);
                     on_updated.call(());
                 }
                 Err(e) => err_msg.set(Some(e.to_string())),
@@ -1229,27 +1353,95 @@ fn RulesAndTestPanel(
     };
 
     rsx! {
-        // Test Sandbox Card
+        // Test Sandbox & AI Regex Generator Card
         div { class: "card",
-            h3 { style: "margin:0 0 8px;font-size:15px;", "解析测试沙盒（粘贴银行短信/邮件正文）" }
-            div { class: "form-group",
-                label { class: "form-label", "邮件标题" }
-                input { class: "input", value: "{test_subject}", oninput: move |e| test_subject.set(e.value()) }
+            h3 { style: "margin:0 0 8px;font-size:15px;", "解析测试沙盒 & AI 生成正则规则" }
+            div { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px;",
+                div { class: "form-group",
+                    label { class: "form-label", "发件人（可选）" }
+                    input {
+                        class: "input",
+                        placeholder: "如：95599 / bank@cmb.com",
+                        value: "{test_sender}",
+                        oninput: move |e| test_sender.set(e.value()),
+                    }
+                }
+                div { class: "form-group",
+                    label { class: "form-label", "邮件标题（可选）" }
+                    input {
+                        class: "input",
+                        placeholder: "如：农行短信通知",
+                        value: "{test_subject}",
+                        oninput: move |e| test_subject.set(e.value()),
+                    }
+                }
             }
             div { class: "form-group",
-                label { class: "form-label", "短信/邮件正文" }
+                label { class: "form-label", "示例短信 / 邮件正文" }
                 textarea {
                     class: "input",
                     rows: 3,
+                    placeholder: "粘贴任意银行短信、微信/支付宝通知或账单邮件正文...",
                     value: "{test_body}",
                     oninput: move |e| test_body.set(e.value()),
                 }
             }
-            div { class: "btn-row", style: "margin-top:6px;",
+            div { class: "form-group",
+                label { class: "form-label", "生成说明（可选，给 AI 的额外要求）" }
+                input {
+                    class: "input",
+                    placeholder: "如：把转支记为转账；商户名取“向XX完成”中间的文字",
+                    value: "{test_hint}",
+                    oninput: move |e| test_hint.set(e.value()),
+                }
+            }
+            div { class: "btn-row", style: "margin-top:6px;flex-wrap:wrap;",
+                button {
+                    r#type: "button",
+                    class: "btn btn-primary",
+                    style: "flex:1;min-width:130px;background:#7C3AED;",
+                    disabled: ai_gen_busy(),
+                    onclick: move |_| {
+                        test_msg.set(None);
+                        ai_gen_err.set(None);
+                        ai_gen_result.set(None);
+                        ai_gen_busy.set(true);
+                        let hint_val = test_hint().trim().to_string();
+                        let input = GenerateRegexRuleInput {
+                            ledger_id,
+                            sender: test_sender(),
+                            subject: test_subject(),
+                            body: test_body(),
+                            hint: if hint_val.is_empty() { None } else { Some(hint_val) },
+                        };
+                        spawn(async move {
+                            let res = api::generate_regex_rule(input).await;
+                            ai_gen_busy.set(false);
+                            match res {
+                                Ok(generated) => {
+                                    rule_name.set(generated.name.clone());
+                                    sender_pattern.set(generated.sender_pattern.clone().unwrap_or_default());
+                                    subject_pattern.set(generated.subject_pattern.clone().unwrap_or_default());
+                                    body_pattern.set(generated.body_pattern.clone());
+                                    rule_tx_type.set(generated.tx_type.clone());
+                                    if let Some(aid) = generated.preview.matched_account_id {
+                                        rule_acc_id.set(Some(aid));
+                                    }
+                                    if let Some(cid) = generated.preview.matched_category_id {
+                                        rule_cat_id.set(Some(cid));
+                                    }
+                                    ai_gen_result.set(Some(generated));
+                                }
+                                Err(e) => ai_gen_err.set(Some(e.to_string())),
+                            }
+                        });
+                    },
+                    if ai_gen_busy() { "AI 生成中..." } else { "AI 生成正则" }
+                }
                 button {
                     r#type: "button",
                     class: "btn btn-secondary",
-                    style: "flex:1;",
+                    style: "flex:1;min-width:110px;",
                     onclick: move |_| {
                         test_msg.set(None);
                         let s = test_sender();
@@ -1266,7 +1458,7 @@ fn RulesAndTestPanel(
                 button {
                     r#type: "button",
                     class: "btn btn-primary",
-                    style: "flex:1;",
+                    style: "flex:1;min-width:110px;",
                     onclick: move |_| {
                         test_msg.set(None);
                         let s = test_sender();
@@ -1283,6 +1475,82 @@ fn RulesAndTestPanel(
                         });
                     },
                     "导入到待核对"
+                }
+            }
+
+            if let Some(err) = ai_gen_err() {
+                div { class: "alert-error", style: "margin-top:10px;margin-bottom:0;", "{err}" }
+            }
+
+            if let Some(generated) = ai_gen_result() {
+                {
+                    let save_input = CreateParseRuleInput {
+                        ledger_id,
+                        name: generated.name.clone(),
+                        priority: 50,
+                        sender_pattern: generated.sender_pattern.clone(),
+                        subject_pattern: generated.subject_pattern.clone(),
+                        body_pattern: Some(generated.body_pattern.clone()),
+                        tx_type: generated.tx_type.clone(),
+                        account_id: generated.preview.matched_account_id,
+                        category_id: generated.preview.matched_category_id,
+                        auto_confirm: false,
+                    };
+                    rsx! {
+                        div { style: "margin-top:12px;padding:12px;border-radius:12px;background:rgba(124,58,237,0.08);border:1px solid rgba(124,58,237,0.28);font-size:13px;line-height:1.65;",
+                            div { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;",
+                                div { style: "font-weight:700;color:#7C3AED;",
+                                    "AI 已生成规则：{generated.name}"
+                                    span { class: "badge", style: "background:var(--primary-soft);color:var(--primary);",
+                                        "{tx_type_label(&generated.tx_type)}"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-primary",
+                                    style: "padding:5px 10px;font-size:12px;flex-shrink:0;",
+                                    onclick: move |_| {
+                                        let inp = save_input.clone();
+                                        spawn(async move {
+                                            match api::create_parse_rule(inp).await {
+                                                Ok(_) => {
+                                                    test_msg.set(Some("已保存 AI 生成的正则规则！".to_string()));
+                                                    ai_gen_result.set(None);
+                                                    rule_name.set(String::new());
+                                                    sender_pattern.set(String::new());
+                                                    subject_pattern.set(String::new());
+                                                    body_pattern.set(String::new());
+                                                    on_updated.call(());
+                                                }
+                                                Err(e) => ai_gen_err.set(Some(e.to_string())),
+                                            }
+                                        });
+                                    },
+                                    "一键保存规则"
+                                }
+                            }
+                            if !generated.explanation.is_empty() {
+                                div { style: "font-size:12px;color:var(--text-muted);margin-bottom:6px;",
+                                    "{generated.explanation}"
+                                }
+                            }
+                            code { style: "display:block;word-break:break-all;font-size:11px;background:var(--surface);border:1px solid var(--border);padding:8px;border-radius:8px;margin-bottom:8px;user-select:all;",
+                                "{generated.body_pattern}"
+                            }
+                            if generated.preview.matched {
+                                div { style: "font-size:12px;color:var(--income);font-weight:600;",
+                                    "试跑命中 · {tx_type_label(&generated.preview.tx_type)} ¥{format_cents(generated.preview.amount_cents)} · 商户：{generated.preview.merchant} · 尾号：{generated.preview.last4.as_deref().unwrap_or(\"-\")} · 时间：{generated.preview.occurred_local}"
+                                }
+                            } else {
+                                div { style: "font-size:12px;color:var(--expense);",
+                                    "{generated.preview.error.as_deref().unwrap_or(\"生成的正则未能命中示例，可在下方自定义规则表单中微调\")}"
+                                }
+                            }
+                            div { style: "font-size:11px;color:var(--text-muted);margin-top:4px;",
+                                "已自动填入下方「自定义解析规则」表单，可直接点击「一键保存规则」，或在下方微调账户/分类后保存。"
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1391,8 +1659,19 @@ fn RulesAndTestPanel(
                         input { class: "input", placeholder: "如：招行加油卡", value: "{rule_name}", oninput: move |e| rule_name.set(e.value()), required: true }
                     }
                     div { class: "form-group",
-                        label { class: "form-label", "正文关键词或正则" }
-                        input { class: "input", placeholder: "如：中国石化", value: "{body_pattern}", oninput: move |e| body_pattern.set(e.value()), required: true }
+                        label { class: "form-label", "发件人正则（可选）" }
+                        input { class: "input", placeholder: "留空匹配全部发件人", value: "{sender_pattern}", oninput: move |e| sender_pattern.set(e.value()) }
+                    }
+                }
+                div { class: "form-group",
+                    label { class: "form-label", "标题正则（可选）" }
+                    input { class: "input", placeholder: "留空匹配全部标题", value: "{subject_pattern}", oninput: move |e| subject_pattern.set(e.value()) }
+                }
+                div { class: "form-group",
+                    label { class: "form-label", "正文关键词或正则" }
+                    input { class: "input", placeholder: "如：中国石化 或含 (?P<amount>...) (?P<merchant>...) 的正则", value: "{body_pattern}", oninput: move |e| body_pattern.set(e.value()), required: true }
+                    div { style: "font-size:11px;color:var(--text-muted);margin-top:4px;",
+                        "支持 Rust 正则与可选命名捕获组：(?P<amount>...)、(?P<merchant>...)、(?P<last4>...)、(?P<time>...)"
                     }
                 }
                 div { style: "display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;",
@@ -1510,7 +1789,11 @@ async fn copy_text_to_clipboard(text: &str) -> bool {
 }
 
 #[component]
-fn WebhookSetupPanel(ledger_id: i64) -> Element {
+fn WebhookSetupPanel(
+    ledger_id: i64,
+    refresh_nonce: u64,
+    #[props(default)] on_use_sample: Option<EventHandler<(String, String, String)>>,
+) -> Element {
     let mut origin = use_signal(String::new);
     let mut copied_tip = use_signal(|| Option::<String>::None);
     let mut token_name = use_signal(|| "SmsForwarder".to_string());
@@ -1709,6 +1992,15 @@ fn WebhookSetupPanel(ledger_id: i64) -> Element {
                     "{suggested_keywords}"
                 }
             }
+        }
+
+        ParseLogsPanel {
+            ledger_id,
+            refresh_nonce,
+            fixed_source_kind: Some("webhook".to_string()),
+            title: Some("Webhook 历史记录".to_string()),
+            empty_hint: Some("通过 SmsForwarder、快捷指令或 API 推送 Webhook 后，所有收到的通知与解析结果都会展示在这里".to_string()),
+            on_use_sample,
         }
     }
 }

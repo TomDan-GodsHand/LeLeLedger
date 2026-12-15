@@ -90,14 +90,14 @@ pub fn clean_email_body(raw: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub(crate) struct DbRule {
-    name: String,
-    sender_pattern: Option<String>,
-    subject_pattern: Option<String>,
-    body_pattern: Option<String>,
-    tx_type: String,
-    account_id: Option<i64>,
-    category_id: Option<i64>,
-    auto_confirm: bool,
+    pub(crate) name: String,
+    pub(crate) sender_pattern: Option<String>,
+    pub(crate) subject_pattern: Option<String>,
+    pub(crate) body_pattern: Option<String>,
+    pub(crate) tx_type: String,
+    pub(crate) account_id: Option<i64>,
+    pub(crate) category_id: Option<i64>,
+    pub(crate) auto_confirm: bool,
 }
 
 fn pattern_matches(pattern: &Option<String>, text: &str) -> bool {
@@ -499,15 +499,66 @@ pub fn parse_bills_core(
             && (pattern_matches(&rule.body_pattern, &cleaned_body)
                 || pattern_matches(&rule.body_pattern, body))
         {
-            if let Some(amount_cents) = extract_generic_amount(&combined) {
+            // Optional named capture groups in body_pattern:
+            // (?P<amount>...), (?P<merchant>...), (?P<last4>...), (?P<time>...)
+            let mut cap_amount: Option<i64> = None;
+            let mut cap_merchant: Option<String> = None;
+            let mut cap_last4: Option<String> = None;
+            let mut cap_time: Option<DateTime<Utc>> = None;
+
+            if let Some(pat) = rule
+                .body_pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Ok(re) = Regex::new(pat)
+                && let Some(caps) = re.captures(&cleaned_body).or_else(|| re.captures(body))
+            {
+                if let Some(m) = caps.name("amount") {
+                    let unsigned = m.as_str().trim().trim_start_matches(['-', '+']);
+                    cap_amount = parse_amount_str(unsigned);
+                }
+                if let Some(m) = caps.name("merchant") {
+                    let s = m.as_str().trim();
+                    if !s.is_empty() {
+                        cap_merchant = Some(s.chars().take(60).collect());
+                    }
+                }
+                if let Some(m) = caps.name("last4") {
+                    let s = m.as_str().trim();
+                    if s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()) {
+                        cap_last4 = Some(s.to_string());
+                    }
+                }
+                if let Some(m) = caps.name("time") {
+                    cap_time = parse_flexible_datetime(m.as_str(), received_at_utc, tz_str);
+                }
+            }
+
+            if let Some(amount_cents) = cap_amount.or_else(|| extract_generic_amount(&combined)) {
+                let merchant = cap_merchant.unwrap_or_else(|| {
+                    if !subject.trim().is_empty() {
+                        subject.trim().chars().take(40).collect()
+                    } else {
+                        cleaned_body
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(40)
+                            .collect()
+                    }
+                });
                 return vec![ParsedBill {
                     parse_method: "custom_rule".to_string(),
                     matched_rule: format!("自定义规则: {}", rule.name),
                     tx_type: rule.tx_type.clone(),
                     amount_cents,
-                    last4: extract_last4(&combined),
-                    merchant: subject.trim().chars().take(40).collect(),
-                    occurred_at_utc: extract_month_day_time(&combined, received_at_utc, tz_str),
+                    last4: cap_last4.or_else(|| extract_last4(&combined)),
+                    merchant,
+                    occurred_at_utc: cap_time
+                        .unwrap_or_else(|| extract_month_day_time(&combined, received_at_utc, tz_str)),
                     suggested_tags: detect_tags(&combined),
                     suggested_category_hint: guess_category_hint(&combined),
                     forced_account_id: rule.account_id,
@@ -724,6 +775,87 @@ async fn load_enabled_rules(pool: &SqlitePool, ledger_id: i64) -> Result<Vec<DbR
         .collect())
 }
 
+pub(crate) async fn preview_parse_with_single_rule(
+    pool: &SqlitePool,
+    user: &UserInfo,
+    ledger_id: i64,
+    sender: &str,
+    subject: &str,
+    body: &str,
+    rule: DbRule,
+) -> Result<ParsedPreviewDto, String> {
+    ensure_ledger_access(pool, user.id, ledger_id, false).await?;
+    let accounts = list_accounts(pool, user, ledger_id).await?;
+    let categories = list_categories(pool, user, ledger_id).await?;
+
+    let bills = parse_bills_core(sender, subject, body, Utc::now(), &user.timezone, &[rule]);
+    let Some(parsed) = bills
+        .into_iter()
+        .find(|b| b.parse_method == "custom_rule")
+    else {
+        return Ok(ParsedPreviewDto {
+            matched: false,
+            parse_method: "none".to_string(),
+            matched_rule: String::new(),
+            tx_type: "expense".to_string(),
+            amount_cents: 0,
+            last4: None,
+            matched_account_id: None,
+            matched_account_name: None,
+            matched_category_id: None,
+            matched_category_name: None,
+            merchant: String::new(),
+            occurred_local: String::new(),
+            suggested_tags: vec![],
+            auto_confirm: false,
+            error: Some("生成的正则未能命中示例文本或未能提取金额，请调整后重试".to_string()),
+        });
+    };
+
+    let matched_acc = parsed
+        .forced_account_id
+        .and_then(|aid| accounts.iter().find(|a| a.id == aid))
+        .or_else(|| {
+            parsed.last4.as_deref().and_then(|l4| {
+                accounts
+                    .iter()
+                    .find(|a| !a.is_archived && a.last4.as_deref() == Some(l4))
+            })
+        });
+
+    let matched_cat = parsed
+        .forced_category_id
+        .and_then(|cid| categories.iter().find(|c| c.id == cid))
+        .or_else(|| {
+            parsed.suggested_category_hint.as_deref().and_then(|hint| {
+                categories
+                    .iter()
+                    .find(|c| c.name.contains(hint) || hint.contains(&c.name))
+            })
+        });
+
+    let (occurred_local, _) =
+        utc_rfc3339_to_local_parts(&parsed.occurred_at_utc.to_rfc3339(), &user.timezone);
+
+    Ok(ParsedPreviewDto {
+        matched: true,
+        parse_method: parsed.parse_method,
+        matched_rule: parsed.matched_rule,
+        tx_type: parsed.tx_type,
+        amount_cents: parsed.amount_cents,
+        last4: parsed.last4,
+        matched_account_id: matched_acc.map(|a| a.id),
+        matched_account_name: matched_acc.map(|a| a.display_name().to_string()),
+        matched_category_id: matched_cat.map(|c| c.id),
+        matched_category_name: matched_cat.map(|c| c.name.clone()),
+        merchant: parsed.merchant,
+        occurred_local,
+        suggested_tags: parsed.suggested_tags,
+        auto_confirm: parsed.auto_confirm,
+        error: None,
+    })
+}
+
 pub async fn preview_parse_message(
     pool: &SqlitePool,
     user: &UserInfo,
@@ -877,13 +1009,20 @@ pub async fn ingest_inbound_message(
     }
 
     let now = Utc::now().to_rfc3339();
+    let normalized_kind = match msg.source_kind.trim() {
+        "email" => "email",
+        "webhook" => "webhook",
+        "test" => "test",
+        _ if msg.source_id.is_some() => "email",
+        _ => "webhook",
+    };
     let raw_res = sqlx::query(
         r#"
         INSERT INTO raw_messages (
             source_id, ledger_id, external_id, content_hash, sender, subject, body_text,
-            received_at, parse_status, created_at
+            received_at, parse_status, source_kind, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
         "#,
     )
     .bind(msg.source_id)
@@ -894,6 +1033,7 @@ pub async fn ingest_inbound_message(
     .bind(&msg.subject)
     .bind(&msg.body_text)
     .bind(msg.received_at_utc.to_rfc3339())
+    .bind(normalized_kind)
     .bind(&now)
     .execute(pool)
     .await
@@ -1040,6 +1180,11 @@ pub async fn ingest_inbound_message(
             .map(|s| s.chars().take(300).collect::<String>())
             .unwrap_or_else(|| fallback_clean_note.clone());
 
+        let tx_source = match normalized_kind {
+            "email" => "email",
+            "webhook" => "webhook",
+            _ => "manual",
+        };
         let tx_res = sqlx::query(
             r#"
             INSERT INTO transactions (
@@ -1059,7 +1204,7 @@ pub async fn ingest_inbound_message(
         .bind(parsed.occurred_at_utc.to_rfc3339())
         .bind(&parsed.merchant)
         .bind(&note_text)
-        .bind(&msg.source_kind)
+        .bind(tx_source)
         .bind(status)
         .bind(raw_id)
         .bind(possible_dup_id)
@@ -1119,6 +1264,7 @@ pub async fn list_parse_logs(
     ledger_id: i64,
     status_filter: Option<String>,
     method_filter: Option<String>,
+    source_kind_filter: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<ParseLogDto>, String> {
     ensure_ledger_access(pool, user.id, ledger_id, false).await?;
@@ -1134,12 +1280,18 @@ pub async fn list_parse_logs(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let kind_clean = source_kind_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let mut sql = String::from(
         r#"
         SELECT
             rm.id,
             rm.source_id,
+            COALESCE(rm.source_kind, '') AS source_kind,
             COALESCE(s.name, '') AS source_name,
             COALESCE(rm.sender, '') AS sender,
             COALESCE(rm.subject, '') AS subject,
@@ -1163,6 +1315,9 @@ pub async fn list_parse_logs(
     if method_clean.is_some() {
         sql.push_str(" AND rm.parse_method = ?");
     }
+    if kind_clean.is_some() {
+        sql.push_str(" AND rm.source_kind = ?");
+    }
     sql.push_str(" ORDER BY rm.id DESC LIMIT ?");
 
     let mut q = sqlx::query(&sql).bind(ledger_id);
@@ -1171,6 +1326,9 @@ pub async fn list_parse_logs(
     }
     if let Some(ref md) = method_clean {
         q = q.bind(md);
+    }
+    if let Some(ref kd) = kind_clean {
+        q = q.bind(kd);
     }
     q = q.bind(lim);
 
@@ -1225,13 +1383,25 @@ pub async fn list_parse_logs(
         .map(|r| {
             let id: i64 = r.get("id");
             let source_id: Option<i64> = r.get("source_id");
+            let raw_kind: String = r.get("source_kind");
+            let source_kind = if !raw_kind.trim().is_empty() {
+                raw_kind
+            } else if source_id.is_some() {
+                "email".to_string()
+            } else {
+                "webhook".to_string()
+            };
             let raw_source_name: String = r.get("source_name");
             let source_name = if !raw_source_name.trim().is_empty() {
                 raw_source_name
             } else if source_id.is_some() {
                 "已删除邮箱".to_string()
+            } else if source_kind == "webhook" {
+                "Webhook 推送".to_string()
+            } else if source_kind == "test" {
+                "规则沙盒测试".to_string()
             } else {
-                "手动测试 / Webhook".to_string()
+                "邮箱 / 手动导入".to_string()
             };
             let body_text: String = r.get("body_text");
             let cleaned = clean_email_body(&body_text);
@@ -1249,6 +1419,7 @@ pub async fn list_parse_logs(
             };
             ParseLogDto {
                 id,
+                source_kind,
                 source_name,
                 sender: r.get("sender"),
                 subject: r.get("subject"),
@@ -1437,5 +1608,29 @@ RMB -18.00
         assert_eq!(income_res.tx_type, "income");
         assert_eq!(income_res.amount_cents, 50000);
         assert_eq!(income_res.merchant, "张三");
+    }
+
+    #[test]
+    fn test_custom_rule_named_capture_groups() {
+        let body = "【某某银行】卡尾号8899于12月15日19:00在星巴克咖啡支出128.50";
+        let rules = vec![DbRule {
+            name: "某某银行消费".to_string(),
+            sender_pattern: None,
+            subject_pattern: None,
+            body_pattern: Some(
+                r"【某某银行】卡尾号(?P<last4>\d{4})于(?P<time>\d{1,2}月\d{1,2}日\d{1,2}:\d{2})在(?P<merchant>.+?)支出(?P<amount>[0-9,]+\.[0-9]{2})"
+                    .to_string(),
+            ),
+            tx_type: "expense".to_string(),
+            account_id: None,
+            category_id: None,
+            auto_confirm: false,
+        }];
+        let res = parse_message_core("bank", "", body, Utc::now(), "Asia/Shanghai", &rules)
+            .expect("named capture rule should match");
+        assert_eq!(res.parse_method, "custom_rule");
+        assert_eq!(res.amount_cents, 12850);
+        assert_eq!(res.last4.as_deref(), Some("8899"));
+        assert_eq!(res.merchant, "星巴克咖啡");
     }
 }
